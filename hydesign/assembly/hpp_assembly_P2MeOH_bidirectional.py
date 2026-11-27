@@ -16,9 +16,7 @@ from hydesign.costs.costs_P2MeOH import (
 from hydesign.ems.ems_P2MeOH_bidirectional import (
     ems_P2MeOH_bidirectional_comp as ems_P2MeOH_bidirectional,
 )
-from hydesign.finance.finance_P2MeOH_bidirectional import (
-    finance_P2MeOH_bidirectional_comp as finance_P2MeOH_bidirectional,
-)
+from hydesign.finance.finance import finance_comp as finance_P2MeOH_bidirectional
 from hydesign.pv.pv import pvp_comp as pvp  # , pvp_with_degradation
 from hydesign.weather.weather import ABL_comp as ABL
 from hydesign.wind.wind import (
@@ -215,6 +213,10 @@ class hpp_model_P2MeOH_bidirectional(hpp_base):
             (
                 "finance_P2MeOH_bidirectional",
                 finance_P2MeOH_bidirectional(
+                    use_case="P2MeOH_bidirectional",
+                    sink_cash_flows_before_year_zero=sim_pars.get(
+                        "sink_cash_flows_before_year_zero", False
+                    ),
                     N_time=N_time,
                     # Depreciation curve
                     depreciation_yr=sim_pars["depreciation_yr"],

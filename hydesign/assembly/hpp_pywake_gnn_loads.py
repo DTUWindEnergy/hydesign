@@ -585,6 +585,9 @@ class hpp_model(hpp_base):
             (
                 "finance",
                 finance_comp(
+                    sink_cash_flows_before_year_zero=sim_pars.get(
+                        "sink_cash_flows_before_year_zero", False
+                    ),
                     N_time=N_time,
                     # Depreciation curve
                     depreciation_yr=sim_pars["depreciation_yr"],
@@ -602,8 +605,6 @@ class hpp_model(hpp_base):
                     # time_str = sim_pars['time_str']
                 ),
                 {
-                    "CAPEX_el": "CAPEX_sh",
-                    "OPEX_el": "OPEX_sh",
                     "penalty_t": "penalty_t_with_deg",
                 },  # {<input-key-name in model> (that corresponds to): <output-key-name from prior component>}
             ),

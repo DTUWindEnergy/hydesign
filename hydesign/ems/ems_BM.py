@@ -1593,7 +1593,8 @@ def ems_cplex_parts(
     mdl.context.cplex_parameters.threads = 1
     # CPLEX parameter pg 87 Emphasize feasibility over optimality
     mdl.context.cplex_parameters.emphasis.mip = 4
-    mdl.context.cplex_parameters.timelimit = 1e-1
+    # Deterministic work limit (ticks), so the result does not depend on machine speed
+    mdl.context.cplex_parameters.dettimelimit = 1e4
     mdl.context.cplex_parameters.mip.tolerances.mipgap = 1e-4
     # mdl.context.cplex_parameters.mip.limits.strongit = 3
     # mdl.context.cplex_parameters.mip.strategy.search = 1 #  branch and cut strategy; disable dynamic

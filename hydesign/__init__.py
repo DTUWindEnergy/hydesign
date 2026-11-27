@@ -1,3 +1,7 @@
+import os
+
+os.environ.setdefault("OPENMDAO_REPORTS", "0")
+
 try:  # pragma: no cover
     from hydesign._version import __version__
 

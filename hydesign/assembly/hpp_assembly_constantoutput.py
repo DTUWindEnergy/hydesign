@@ -207,6 +207,9 @@ class hpp_model_constant_output(hpp_base):
             (
                 "finance",
                 finance(
+                    sink_cash_flows_before_year_zero=sim_pars.get(
+                        "sink_cash_flows_before_year_zero", False
+                    ),
                     N_time=N_time,
                     # Depreciation curve
                     depreciation_yr=sim_pars["depreciation_yr"],

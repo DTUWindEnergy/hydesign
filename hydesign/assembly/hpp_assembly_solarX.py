@@ -12,7 +12,7 @@ from hydesign.costs.costs_solarX import shared_cost_comp as shared_cost
 from hydesign.cpv.cpv import cpv_comp as cpv
 from hydesign.cst.cst import cst_comp as cst
 from hydesign.ems.EmsSolarX import EmsSolarX_comp as EmsSolarX
-from hydesign.finance.finance_solarX import finance_solarX_comp as finance_solarX
+from hydesign.finance.finance import finance_comp as finance_solarX
 from hydesign.h2.h2 import BiogasH2_comp as BiogasH2
 from hydesign.sf.sf import sf_comp as sf
 
@@ -255,6 +255,10 @@ class hpp_model_solarX(hpp_base):
             (
                 "finance_solarX",
                 finance_solarX(
+                    use_case="solarX",
+                    sink_cash_flows_before_year_zero=sim_pars.get(
+                        "sink_cash_flows_before_year_zero", False
+                    ),
                     N_time=N_time,
                     # Depreciation curve
                     depreciation_yr=sim_pars["depreciation_yr"],

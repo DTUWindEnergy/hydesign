@@ -1,3 +1,4 @@
+import gc
 import importlib
 import json
 import os
@@ -128,15 +129,16 @@ if not importlib.util.find_spec("hydesign"):
             return
         folder = Path(tfp) / "tmp"
         initpy = folder / "__init__.py"
+        package = "hydesign.tests.test_files.tmp"
+        name = f'{os.path.basename(self.filename).replace(".","_")}'
+        matplotlib_backend = matplotlib.get_backend()
 
         try:
             import contextlib
 
-            name = f'{os.path.basename(self.filename).replace(".","_")}'
             with contextlib.redirect_stdout(StringIO()):
                 with contextlib.redirect_stderr(StringIO()):
 
-                    matplotlib_backend = matplotlib.get_backend()
                     matplotlib.use("Agg")
 
                     code_str = "\n".join(lines)
@@ -144,12 +146,7 @@ if not importlib.util.find_spec("hydesign"):
                     os.makedirs(folder, exist_ok=True)
                     p.write_text(code_str)
                     initpy.write_text("")
-                    if f"hydesign.tests.test_files.tmp.{name}" in sys.modules:
-                        importlib.reload(
-                            sys.modules[f"tmp.hydesign.tests.test_files.tmp.{name}"]
-                        )
-                    else:
-                        importlib.import_module(f"hydesign.tests.test_files.tmp.{name}")
+                    importlib.import_module(f"{package}.{name}")
                     p.unlink()
 
         except Exception as e:
@@ -162,6 +159,11 @@ if not importlib.util.find_spec("hydesign"):
             plt.close("all")
             matplotlib.use(matplotlib_backend)
             initpy.unlink()
+            # Release the notebook module and everything it created
+            sys.modules.pop(f"{package}.{name}", None)
+            if package in sys.modules and hasattr(sys.modules[package], name):
+                delattr(sys.modules[package], name)
+            gc.collect()
 
     def check_links(self):
         txt = "\n".join(self.get_text())

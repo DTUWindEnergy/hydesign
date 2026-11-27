@@ -19,7 +19,7 @@ from hydesign.ems.ems_P2X import (
     ems_long_term_operation_p2x_comp as ems_long_term_operation_p2x,
 )
 from hydesign.ems.ems_P2X import ems_P2X_comp as ems_P2X
-from hydesign.finance.finance_P2X import finance_P2X_comp as finance_P2X
+from hydesign.finance.finance import finance_comp as finance_P2X
 from hydesign.openmdao_wrapper import ComponentWrapper
 from hydesign.pv.pv import pvp as pvp_pp
 from hydesign.pv.pv import pvp_with_degradation as pvp_with_degradation_pp
@@ -483,6 +483,10 @@ class hpp_model(hpp_base):
             (
                 "finance_comp",
                 finance_P2X(
+                    use_case="P2X",
+                    sink_cash_flows_before_year_zero=sim_pars.get(
+                        "sink_cash_flows_before_year_zero", False
+                    ),
                     N_time=N_time,
                     depreciation_yr=sim_pars["depreciation_yr"],
                     depreciation=sim_pars["depreciation"],

@@ -18,7 +18,7 @@ from hydesign.costs.costs import shared_cost_comp as shared_cost
 from hydesign.costs.costs import wpp_cost_comp as wpp_cost
 from hydesign.ems.ems_BM import ems_comp as ems
 from hydesign.ems.ems_BM import ems_long_term_operation_comp as ems_long_term_operation
-from hydesign.finance.finance_BM import finance_comp as finance
+from hydesign.finance.finance import finance_comp as finance
 from hydesign.pv.pv import pvp_comp as pvp
 from hydesign.pv.pv import pvp_with_degradation_comp as pvp_with_degradation
 from hydesign.weather.weather import ABL_comp as ABL
@@ -286,6 +286,10 @@ class hpp_model(hpp_base):
             (
                 "finance",
                 finance(
+                    use_case="BM",
+                    sink_cash_flows_before_year_zero=sim_pars.get(
+                        "sink_cash_flows_before_year_zero", False
+                    ),
                     N_time=N_time,
                     # Depreciation curve
                     depreciation_yr=sim_pars["depreciation_yr"],

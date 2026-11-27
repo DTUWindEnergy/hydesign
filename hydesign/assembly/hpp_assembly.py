@@ -687,6 +687,9 @@ class hpp_model(hpp_base):
             (
                 "finance",
                 finance_standard(
+                    sink_cash_flows_before_year_zero=sim_pars.get(
+                        "sink_cash_flows_before_year_zero", False
+                    ),
                     N_time=N_time,
                     life_y=life_y,
                     project_life_y=project_life_y,
@@ -705,7 +708,6 @@ class hpp_model(hpp_base):
                     ref_yr_inflation=sim_pars["ref_yr_inflation"],
                     phasing_yr=sim_pars["phasing_yr"],
                     phasing_CAPEX=sim_pars["phasing_CAPEX"],
-                    depre_rate=1 / life_y,
                 ),
                 {
                     "CAPEX_sh": "CAPEX_sh",

@@ -11,7 +11,7 @@ from hydesign.costs.costs import pvp_cost_comp as pvp_cost
 from hydesign.costs.costs import shared_cost_comp as shared_cost
 from hydesign.costs.costs import wpp_cost_comp as wpp_cost
 from hydesign.ems.ems_P2X import ems_P2X_comp as ems  # , ems_long_term_operation
-from hydesign.finance.finance_P2X import finance_P2X_comp as finance_P2X
+from hydesign.finance.finance import finance_comp as finance_P2X
 from hydesign.pv.pv import pvp_comp as pvp  # , pvp_with_degradation
 from hydesign.weather.weather import ABL_comp as ABL
 from hydesign.wind.wind import genericWake_surrogate_comp as genericWake_surrogate
@@ -184,6 +184,10 @@ class hpp_model_P2X(hpp_base):
             (
                 "finance_P2X",
                 finance_P2X(
+                    use_case="P2X",
+                    sink_cash_flows_before_year_zero=sim_pars.get(
+                        "sink_cash_flows_before_year_zero", False
+                    ),
                     N_time=N_time,
                     depreciation_yr=sim_pars["depreciation_yr"],
                     depreciation=sim_pars["depreciation"],

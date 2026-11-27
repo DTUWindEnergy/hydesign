@@ -117,6 +117,9 @@ land_cost: 300_000  #  [Euro/km**2] from Hybridize imputs 6-12k Euro/acre. 1km2 
 # --------------------------------------------------------------------------------------------
 # Financial and Economic data (ATB NREL)
 # --------------------------------------------------------------------------------------------
+# The WACCs are nominal, post-tax discount rates (after-tax WACC). They are applied to
+# the nominal cash flow after tax; prices and costs are given in real money of year zero
+# (ref_yr_inflation) and inflated with the inflation curve below.
 wind_WACC: 0.06    # Markup of after tax WACC for onshore WT
 solar_WACC: 0.06   # After tax WACC for solar PV
 battery_WACC: 0.06 # After tax WACC for stationary storge li-ion batteries

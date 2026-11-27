@@ -1,46 +1,477 @@
-import glob
-import os
-import time
+"""Financial model of a hybrid power plant, for all use cases (see hydesign.use_cases)."""
 
-# basic libraries
 import numpy as np
 import numpy_financial as npf
 
-# import seaborn as sns
-import openmdao.api as om
-import pandas as pd
-import scipy as sp
-import yaml
-from numpy import newaxis as na
-
+from hydesign.finance.utils import (  # noqa: F401  (also re-exported)
+    HOURS_PER_YEAR,
+    _year_activity,
+    calculate_cash_flow,
+    calculate_IRR,
+    calculate_NPV_IRR,
+    calculate_WACC,
+    fold_to_year_0,
+    get_inflation_index,
+    shared_infrastructure,
+    solve_break_even,
+    technology_vectors,
+    weighted_WACC,
+    yearly,
+)
 from hydesign.openmdao_wrapper import ComponentWrapper
+from hydesign.use_cases import USE_CASES, tech_dict
+
+SCHEDULABLE_TECHNOLOGIES = ("wind", "solar", "battery")
 
 
-def _year_activity(start_year, component_life_y, project_life_y):
-    years = np.arange(project_life_y)
-    return ((years >= start_year) & (years < start_year + component_life_y)).astype(
-        float
-    )
+def _scalar(x):
+    return float(np.asarray(x).sum())
 
 
-def _phase_capex(capex, technology, project_life_y, discount_rate):
-    """Place a technology's CAPEX payments on the project cash-flow timeline."""
-    vector = np.zeros(project_life_y + 1)
-    if capex <= 0 or technology is None:
-        return vector
+class finance:
+    """Financial model of a hybrid power plant."""
 
-    deployment_year = technology["deployment_year"]
-    phasing = technology.get("capex_phasing", {"years": [0], "shares": [1.0]})
-    for relative_year, share in zip(phasing["years"], phasing["shares"]):
-        payment_year = deployment_year + relative_year
-        payment = capex * share
-        if payment_year < 0:
-            # The finance timeline starts at project year zero. Preserve the
-            # present value of pre-project payments at that boundary.
-            payment /= (1 + discount_rate) ** payment_year
-            payment_year = 0
-        vector[payment_year] += payment
-    return vector
+    def __init__(
+        self,
+        N_time=None,  # not used, a year is 365 * 24 h
+        # Depreciation curve, vs. years since deployment
+        depreciation_yr=(0, 25),
+        depreciation=(0, 1),
+        # Inflation curve
+        inflation_yr=(0,),
+        inflation=(0,),
+        ref_yr_inflation=0,  # year zero: year of the real prices and of the NPV
+        # CAPEX phasing of technologies without a schedule
+        phasing_yr=(0,),
+        phasing_CAPEX=(1,),
+        life_y=25,
+        project_life_y=None,
+        life_h=None,
+        technology_schedule=None,  # wind, solar, battery not in it are not deployed
+        wind_operation_year=0,
+        solar_operation_year=0,
+        battery_operation_year=0,
+        sink_cash_flows_before_year_zero=False,  # leave them out of NPV, IRR, break-even
+        use_case="standard",
+        intervals_per_hour=None,  # default from the use case
+        **parameters,  # fixed values of use-case inputs, e.g. price_H2 for P2X
+    ):
+        """Finance model of a use case."""
+        self.use_case = USE_CASES[use_case]["io"]
+        self.technologies = {
+            name: tech_dict[name] for name in USE_CASES[use_case]["techs"]
+        }
+        self.use_case_name = use_case
+        self.parameters = parameters
+
+        # Lifetime
+        if life_h is not None:
+            self.project_life_y = int(np.ceil(life_h / HOURS_PER_YEAR))
+            self.life_h = int(life_h)
+            self.life_y = self.project_life_y
+        else:
+            self.project_life_y = int(project_life_y or life_y)
+            self.life_h = self.project_life_y * HOURS_PER_YEAR
+            self.life_y = int(life_y)
+        if intervals_per_hour is None:
+            intervals_per_hour = self.use_case["finance"].get("intervals_per_hour", 1)
+        self.intervals_per_hour = intervals_per_hour
+        self.life_steps = self.life_h * intervals_per_hour
+
+        # Depreciation curve
+        self.depreciation_yr = depreciation_yr
+        self.depreciation = depreciation
+
+        # Inflation curve and year zero
+        self.inflation_yr = inflation_yr
+        self.inflation = inflation
+        self.ref_yr_inflation = int(ref_yr_inflation)
+        self.sink_cash_flows_before_year_zero = sink_cash_flows_before_year_zero
+
+        # Deployment of each technology
+        self.technology_schedule = technology_schedule
+        self.default_capex_phasing = {
+            "years": [int(y) for y in phasing_yr],
+            "shares": list(np.asarray(phasing_CAPEX) / np.sum(phasing_CAPEX)),
+        }
+        self.operation_year = {
+            "wind": int(wind_operation_year),
+            "solar": int(solar_operation_year),
+            "battery": int(battery_operation_year),
+        }
+
+    def values(self, inputs):
+        """All values by name: input defaults, inputs, then constructor parameters."""
+        fin = self.use_case["finance"]
+        defaults = {name: meta["val"] for name, meta in fin["inputs"] if "val" in meta}
+        return {
+            "intervals_per_hour": self.intervals_per_hour,
+            **defaults,
+            **inputs,
+            **self.parameters,
+        }
+
+    def compute(self, **inputs):
+        """Financial metrics of the plant, in the order of ``output_names``."""
+        fin = self.use_case["finance"]
+        use_case_technologies = self.technologies
+        N = self.project_life_y
+        year_zero = self.ref_yr_inflation
+        v = self.values(inputs)
+        tax_rate = _scalar(v["tax_rate"])
+
+        # ===================================================================
+        # Technology level: each technology on its own timeline
+        # ===================================================================
+        technologies = {}
+        for name, t in use_case_technologies.items():
+            if name == "shared":
+                continue
+            if (
+                self.technology_schedule is not None
+                and name in SCHEDULABLE_TECHNOLOGIES
+            ):
+                if name not in self.technology_schedule:
+                    continue  # not deployed
+                deployment = self.technology_schedule[name]
+            else:
+                deployment = dict(
+                    deployment_year=self.operation_year.get(name, 0),
+                    lifetime=self.life_y,
+                    capex_phasing=self.default_capex_phasing,
+                )
+            technologies[name] = dict(
+                technology=name,
+                CAPEX=_scalar(v[t["CAPEX"]]),
+                OPEX=sum(_scalar(v[key]) for key in t["OPEX"]),
+                WACC=_scalar(v[t["WACC"]]),
+                decommissioning=(
+                    _scalar(v[t["decommissioning"]]) if "decommissioning" in t else 0.0
+                ),
+                deployment_year=deployment["deployment_year"],
+                lifetime=deployment["lifetime"],
+                capex_phasing=deployment["capex_phasing"],
+            )
+
+        # ===================================================================
+        # Plant level
+        # ===================================================================
+        # Shared infrastructure, now that it is known which technologies are
+        # deployed when. It gets the mean WACC of the other technologies.
+        if "shared" in use_case_technologies and technologies:
+            shared = use_case_technologies["shared"]
+            land = {
+                name: _scalar(v[use_case_technologies[name]["land"]])
+                for name in technologies
+                if "land" in use_case_technologies[name]
+            }
+            shared_technologies = shared_infrastructure(
+                technologies,
+                CAPEX=_scalar(v[shared["CAPEX"]]),
+                OPEX=sum(_scalar(v[key]) for key in shared["OPEX"]),
+                land=land,
+                end_year=max(
+                    t["deployment_year"] + t["lifetime"] for t in technologies.values()
+                ),
+            )
+            for name, t in shared_technologies.items():
+                technologies[name] = dict(
+                    t, technology="shared", WACC=None, decommissioning=0.0
+                )
+
+        for t in technologies.values():
+            t.update(
+                technology_vectors(
+                    t["CAPEX"],
+                    t["OPEX"],
+                    t["decommissioning"],
+                    t["lifetime"],
+                    t["capex_phasing"],
+                    self.depreciation_yr,
+                    self.depreciation,
+                )
+            )
+
+        # Discount rate: CAPEX weighted WACC, of all technologies and of those in the LCOE
+        LCOE_technologies = fin.get("LCOE_technologies", list(use_case_technologies))
+        discount_rate = weighted_WACC(
+            {name: t["CAPEX"] for name, t in technologies.items()},
+            {name: t["WACC"] for name, t in technologies.items()},
+        )
+        LCOE_WACC = weighted_WACC(
+            {
+                name: t["CAPEX"]
+                for name, t in technologies.items()
+                if t["technology"] in LCOE_technologies
+            },
+            {
+                name: t["WACC"]
+                for name, t in technologies.items()
+                if t["technology"] in LCOE_technologies
+            },
+        )
+
+        # -------------------------------------------------------------------
+        # 1) Timeline: from the first CAPEX payment to the end of the last lifetime
+        # -------------------------------------------------------------------
+        timeline = np.arange(
+            min(
+                [0, year_zero]
+                + [t["deployment_year"] + t["years"][0] for t in technologies.values()]
+            ),
+            max(
+                [N, year_zero]
+                + [t["deployment_year"] + t["years"][-1] for t in technologies.values()]
+            )
+            + 1,
+        )
+        inflation_index = get_inflation_index(
+            yr=timeline,
+            inflation_yr=self.inflation_yr,
+            inflation=self.inflation,
+            ref_yr_inflation=year_zero,
+        )
+
+        # -------------------------------------------------------------------
+        # 2) Allocate the plant vectors, per technology of the use case (real money)
+        # -------------------------------------------------------------------
+        keys = ("CAPEX_vec", "CAPEX_deployment_vec", "OPEX_vec", "decommissioning_vec")
+        plant = {
+            name: {key: np.zeros(len(timeline)) for key in keys}
+            for name in use_case_technologies
+        }
+        depreciation_vec = np.zeros(len(timeline))  # nominal money
+
+        # -------------------------------------------------------------------
+        # 3) Populate: place the vectors of each technology at its deployment year.
+        # The depreciation is of the nominal CAPEX, with payments before project
+        # year 0 compounded to year 0.
+        # -------------------------------------------------------------------
+        for t in technologies.values():
+            at = t["deployment_year"] + t["years"] - timeline[0]
+            for key in keys:
+                plant[t["technology"]][key][at] += t[key]
+            CAPEX_nominal = np.zeros(len(timeline))
+            CAPEX_nominal[at] = t["CAPEX_vec"] * inflation_index[at]
+            depreciation_vec[at] += (
+                np.sum(fold_to_year_0(CAPEX_nominal, timeline, discount_rate))
+                * t["depreciation_share_vec"]
+            )
+
+        # Plant vectors: sum over the technologies, year by year (real money)
+        CAPEX_vec = np.sum([p["CAPEX_vec"] for p in plant.values()], axis=0)
+        OPEX_vec = np.sum([p["OPEX_vec"] for p in plant.values()], axis=0)
+        decommissioning_vec = np.sum(
+            [p["decommissioning_vec"] for p in plant.values()], axis=0
+        )
+
+        # Revenues and production of the operating years 0..N-1 of the time series,
+        # booked at the end of each year (real money, MWh)
+        operating = (timeline >= 1) & (timeline <= N)
+
+        def on_timeline(per_year):
+            vector = np.zeros(len(timeline))
+            vector[operating] = per_year
+            return vector
+
+        revenues = yearly(fin["revenue"](v), N)
+        AEP_per_year = yearly(fin["AEP"](v), N)
+        LCOE_energy_vec = on_timeline(yearly(fin.get("LCOE_energy", fin["AEP"])(v), N))
+
+        # -------------------------------------------------------------------
+        # 4) Cash flow
+        # -------------------------------------------------------------------
+        def cash_flow_of(revenues):
+            return calculate_cash_flow(
+                revenues=on_timeline(revenues),
+                opex=OPEX_vec,
+                capex=CAPEX_vec * inflation_index,
+                depreciation=depreciation_vec,
+                decommissioning=decommissioning_vec * inflation_index,
+                inflation_index=inflation_index,
+                tax_rate=tax_rate,
+            )
+
+        cash_flow = cash_flow_of(revenues)
+
+        # -------------------------------------------------------------------
+        # 5) The cash flows that are valued. Cash flows before project year 0
+        # are compounded to year 0; those before year zero are left out if sunk.
+        # -------------------------------------------------------------------
+        first_valued = max(year_zero, 0) if self.sink_cash_flows_before_year_zero else 0
+
+        def valued(cash_flow):
+            return fold_to_year_0(cash_flow, timeline, discount_rate)[first_valued:]
+
+        def NPV_of(valued_cash_flow):
+            """NPV in year zero."""
+            return npf.npv(discount_rate, valued_cash_flow) * (1 + discount_rate) ** (
+                year_zero - first_valued
+            )
+
+        # -------------------------------------------------------------------
+        # 6) Metrics
+        # -------------------------------------------------------------------
+        NPV = NPV_of(valued(cash_flow))
+        IRR = calculate_IRR(valued(cash_flow), NPV)
+
+        # Break-even prices: the constant price that gives NPV = 0
+        break_even = {}
+        for output_name, (price_name, x0) in fin["break_even"].items():
+
+            def NPV_of_price(price, price_name=price_name):
+                constant_price = price * np.ones_like(
+                    np.asarray(v[price_name], dtype=float)
+                )
+                revenue_t = fin["revenue"](dict(v, **{price_name: constant_price}))
+                return NPV_of(valued(cash_flow_of(yearly(revenue_t, N))))
+
+            break_even[output_name] = self.solve_break_even(
+                output_name, NPV_of_price, x0
+            )
+
+        # LCOE: real costs and energy, discounted with the WACC of the technologies
+        # in the LCOE. CAPEX is counted in the deployment year (phasing is ignored).
+        LCOE_discount = (1 + LCOE_WACC) ** -timeline
+        level_costs = sum(
+            np.sum(
+                (plant[name]["CAPEX_deployment_vec"] + plant[name]["OPEX_vec"])
+                * LCOE_discount
+            )
+            for name in LCOE_technologies
+        )
+        level_AEP = np.sum(LCOE_energy_vec * LCOE_discount)
+        if level_AEP > 0:
+            LCOE = level_costs / level_AEP  # in Euro/MWh
+        else:
+            LCOE = 1e6
+
+        # Outputs. Vectors on the years 0..N: CAPEX nominal (early payments
+        # compounded to year 0), OPEX real per operating year.
+        def CAPEX_output(CAPEX_real_vec):
+            return fold_to_year_0(
+                CAPEX_real_vec * inflation_index, timeline, discount_rate
+            )[: N + 1]
+
+        CAPEX = np.sum(CAPEX_vec)  # total CAPEX (real)
+        outputs = {
+            "CAPEX": CAPEX,
+            "OPEX": OPEX_vec.max(),
+            "revenues": np.mean(revenues),
+            "NPV": NPV,
+            "IRR": IRR,
+            "NPV_over_CAPEX": NPV / CAPEX,
+            "LCOE": LCOE,
+            "mean_AEP": np.mean(AEP_per_year),
+            **break_even,
+            "WACC": discount_rate,
+            "inflation_index": inflation_index[(timeline >= 0) & (timeline <= N)],
+            "cashflow_vec": fold_to_year_0(cash_flow, timeline, discount_rate)[: N + 1],
+            "CAPEX_vec": CAPEX_output(CAPEX_vec),
+            "OPEX_vec": OPEX_vec[operating],
+        }
+        if "penalty" in fin:
+            outputs["penalty_lifetime"] = np.sum(v[fin["penalty"]])
+        for name, t in use_case_technologies.items():
+            outputs[t["CAPEX"] + "_vec"] = CAPEX_output(plant[name]["CAPEX_vec"])
+            outputs[t["OPEX"][0] + "_vec"] = plant[name]["OPEX_vec"][operating]
+
+        # Use-case specific metrics
+        if "extra_outputs" in fin:
+            results = dict(
+                outputs,
+                revenues=revenues,
+                yearly=lambda x: yearly(x, N),
+                iy=np.arange(1, N + 1),
+                CAPEX_total=CAPEX,
+                OPEX_total=outputs["OPEX"],
+            )
+            outputs.update(fin["extra_outputs"](v, results))
+
+        return [outputs[name] for name in self.output_names]
+
+    def solve_break_even(self, output_name, NPV_of_price, x0):
+        """Break-even price (overridable per output)."""
+        return solve_break_even(NPV_of_price, x0)
+
+    @property
+    def output_names(self):
+        """Use-case outputs, then the common outputs."""
+        names = list(self.use_case["finance"]["outputs"])
+        common = [name for name, _ in self.common_outputs() if name not in names]
+        return names + common
+
+    def common_outputs(self):
+        """OpenMDAO outputs available for every use case."""
+        n_points = [self.project_life_y + 1]
+        outputs = [
+            ("revenues", dict(desc="Mean yearly revenue (real)")),
+            ("WACC", dict(desc="CAPEX weighted WACC (nominal, post-tax)")),
+            (
+                "inflation_index",
+                dict(desc="Inflation index, 1 in year zero", shape=n_points),
+            ),
+            ("cashflow_vec", dict(desc="Nominal post-tax cash flow", shape=n_points)),
+        ]
+        for t in self.technologies.values():
+            outputs.append(
+                (
+                    t["CAPEX"] + "_vec",
+                    dict(desc="CAPEX payments (nominal)", shape=n_points),
+                )
+            )
+            outputs.append(
+                (
+                    t["OPEX"][0] + "_vec",
+                    dict(
+                        desc="OPEX of each operating year (real)",
+                        shape=[self.project_life_y],
+                    ),
+                )
+            )
+        outputs.append(
+            ("CAPEX_vec", dict(desc="CAPEX payments (nominal)", shape=n_points))
+        )
+        outputs.append(
+            (
+                "OPEX_vec",
+                dict(
+                    desc="OPEX of each operating year (real)",
+                    shape=[self.project_life_y],
+                ),
+            )
+        )
+        return outputs
+
+
+class finance_comp(ComponentWrapper):
+    """OpenMDAO component of :class:`finance`."""
+
+    def __init__(self, **insta_inp):
+        model = finance(**insta_inp)
+        shapes = {
+            "hourly": [model.life_h],
+            "steps": [model.life_steps],
+            "steps+1": [model.life_steps + 1],
+        }
+        inputs = []
+        for name, meta in model.use_case["finance"]["inputs"]:
+            if name in model.parameters:
+                continue  # fixed by a constructor parameter
+            meta = {k: val for k, val in meta.items() if val is not None}
+            if "shape" in meta:
+                meta["shape"] = shapes[meta["shape"]]
+            inputs.append((name, meta))
+
+        common = dict(model.common_outputs())
+        outputs = [(name, common.get(name, {})) for name in model.output_names]
+
+        super().__init__(
+            inputs=inputs,
+            outputs=outputs,
+            function=model.compute,
+            partial_options=[{"dependent": False, "val": 0}],
+        )
 
 
 def build_finance_vectors(
@@ -59,316 +490,17 @@ def build_finance_vectors(
     CAPEX_sh_s_land=0,
     discount_rate=0,
 ):
-    """Compile technology and shared CAPEX/OPEX contribution vectors.
-
-    CAPEX vectors include project year zero and the terminal project boundary.
-    OPEX vectors are aligned directly with operating years ``0..life-1``.
-    Shared grid/BOS CAPEX is triggered by the first deployment. Land CAPEX is
-    paid incrementally whenever a newly deployed wind or solar plant increases
-    the maximum shared site footprint.
-    """
-    schedule = technology_schedule
-    capex = {
-        "wind": float(CAPEX_w),
-        "solar": float(CAPEX_s),
-        "battery": float(CAPEX_b),
-    }
-    opex = {
-        "wind": float(OPEX_w),
-        "solar": float(OPEX_s),
-        "battery": float(OPEX_b),
-    }
-    activity = {
-        name: (
-            _year_activity(item["deployment_year"], item["lifetime"], project_life_y)
-            if item is not None
-            else np.zeros(project_life_y)
-        )
-        for name, item in (
-            ("wind", schedule.get("wind")),
-            ("solar", schedule.get("solar")),
-            ("battery", schedule.get("battery")),
-        )
-    }
-
-    vectors = {}
-    for name in ("wind", "solar", "battery"):
-        vectors[f"capex_{name}"] = _phase_capex(
-            capex[name], schedule.get(name), project_life_y, discount_rate
-        )
-        vectors[f"opex_{name}"] = activity[name] * opex[name]
-
-    shared_fixed = float(CAPEX_sh_fixed)
-    shared_land = {
-        "wind": float(CAPEX_sh_w_land),
-        "solar": float(CAPEX_sh_s_land),
-    }
-    calculated_shared_total = shared_fixed + max(shared_land.values())
-    # Pure-finance callers may provide only the historical aggregate input.
-    # Treat any unexplained remainder as fixed shared infrastructure.
-    shared_fixed += float(CAPEX_sh) - calculated_shared_total
-    shared_fixed = max(shared_fixed, 0)
-
-    deployments = {}
-    for name, item in schedule.items():
-        deployments.setdefault(item["deployment_year"], []).append(name)
-
-    shared_by_trigger = {name: 0.0 for name in schedule}
-    first_year = min(deployments)
-    first_trigger = next(
-        name for name in ("wind", "solar", "battery") if name in deployments[first_year]
-    )
-    shared_by_trigger[first_trigger] += shared_fixed
-
-    paid_land = 0.0
-    deployed_land = {}
-    for year in sorted(deployments):
-        for name in deployments[year]:
-            if name in shared_land:
-                deployed_land[name] = shared_land[name]
-        required_land = max(deployed_land.values(), default=0.0)
-        land_increment = max(required_land - paid_land, 0.0)
-        if land_increment:
-            trigger = max(
-                (name for name in deployments[year] if name in shared_land),
-                key=shared_land.get,
-            )
-            shared_by_trigger[trigger] += land_increment
-            paid_land = required_land
-
-    vectors["shared_events"] = {}
-    for name, amount in shared_by_trigger.items():
-        if amount > 0:
-            year = schedule[name]["deployment_year"]
-            vectors["shared_events"][year] = (
-                vectors["shared_events"].get(year, 0) + amount
-            )
-    vectors["capex_shared"] = np.zeros(project_life_y + 1)
-    for name, amount in shared_by_trigger.items():
-        vectors["capex_shared"] += _phase_capex(
-            amount, schedule[name], project_life_y, discount_rate
-        )
-
-    any_active = np.maximum.reduce(list(activity.values()))
-    vectors["opex_shared"] = any_active * float(OPEX_sh)
-    vectors["capex_total"] = (
-        sum(vectors[f"capex_{name}"] for name in ("wind", "solar", "battery"))
-        + vectors["capex_shared"]
-    )
-    vectors["opex_total"] = (
-        sum(vectors[f"opex_{name}"] for name in ("wind", "solar", "battery"))
-        + vectors["opex_shared"]
-    )
-    vectors["activity"] = activity
-    return vectors
-
-
-class finance:
-    """Pure Python Hybrid power plant financial model to estimate the overall profitability of the hybrid power plant.
-    It considers different weighted average costs of capital (WACC) for wind, PV and battery. The model calculates
-    the yearly cashflow as a function of the average revenue over the year, the tax rate and WACC after tax
-    ( = weighted sum of the wind, solar, battery, and electrical infrastracture WACC). Net present value (NPV)
-    and levelized cost of energy (LCOE) is then be calculated using the calculates WACC as the discount rate, as well
-    as the internal rate of return (IRR).
-    """
-
-    def __init__(
-        self,
-        N_time,
-        # Depreciation curve
-        depreciation_yr,
-        depreciation,
-        # Inflation curve
-        inflation_yr,
-        inflation,
-        ref_yr_inflation,
-        # Early paying or CAPEX Phasing
-        phasing_yr,
-        phasing_CAPEX,
-        life_y=25,
-        project_life_y=None,
-        wind_operation_year=0,
-        solar_operation_year=0,
-        battery_operation_year=0,
-        depre_rate=None,
-        technology_schedule=None,
-    ):
-        """Initialization of the HPP finance model
-
-        Parameters
-        ----------
-        N_time : Number of hours in the representative dataset
-        life_h : Lifetime of the plant in hours
-        """
-        self.N_time = int(N_time)
-        self.life_y = int(life_y)
-        self.project_life_y = int(project_life_y or life_y)
-        self.life_h = int(self.project_life_y * 365 * 24)
-
-        # Depreciation curve
-        self.depreciation_yr = depreciation_yr
-        self.depreciation = depreciation
-
-        # Inflation curve
-        self.inflation_yr = inflation_yr
-        self.inflation = inflation
-        self.ref_yr_inflation = ref_yr_inflation
-
-        # Early paying or CAPEX Phasing
-        self.phasing_yr = phasing_yr
-        self.phasing_CAPEX = phasing_CAPEX
-        self.wind_operation_year = int(wind_operation_year)
-        self.solar_operation_year = int(solar_operation_year)
-        self.battery_operation_year = int(battery_operation_year)
-        self.depre_rate = 1 / self.life_y if depre_rate is None else depre_rate
-        self.technology_schedule = technology_schedule
-        if technology_schedule is None:
-            self.wind_life_y = self.life_y
-            self.solar_life_y = self.life_y
-            self.battery_life_y = self.life_y
-            self.wind_enabled = True
-            self.solar_enabled = True
-            self.battery_enabled = True
-        else:
-            wind = technology_schedule.get("wind")
-            solar = technology_schedule.get("solar")
-            battery = technology_schedule.get("battery")
-            self.wind_enabled = wind is not None
-            self.solar_enabled = solar is not None
-            self.battery_enabled = battery is not None
-            self.wind_life_y = wind["lifetime"] if wind else 0
-            self.solar_life_y = solar["lifetime"] if solar else 0
-            self.battery_life_y = battery["lifetime"] if battery else 0
-
-    def _year_activity(self, start_year, component_life_y):
-        return _year_activity(start_year, component_life_y, self.project_life_y)
-
-    def compute(
-        self,
-        hpp_t_with_deg,
-        penalty_t,
-        price_t_ext,
-        CAPEX_w,
-        CAPEX_s,
-        CAPEX_b,
-        CAPEX_sh,
-        OPEX_w,
-        OPEX_s,
-        OPEX_b,
-        OPEX_sh,
-        wind_WACC,
-        solar_WACC,
-        battery_WACC,
-        tax_rate,
-        decommissioning_cost_tot_w,
-        decommissioning_cost_tot_s,
-        CAPEX_sh_fixed=0,
-        CAPEX_sh_w_land=0,
-        CAPEX_sh_s_land=0,
-        **kwargs,
-    ):
-        """Calculating the financial metrics of the hybrid power plant project.
-
-        Parameters
-        ----------
-        price_t_ext : Electricity price time series [Eur]
-        hpp_t_with_deg : HPP power time series [MW]
-        penalty_t : penalty for not reaching expected energy productin at peak hours [Eur]
-        CAPEX_w : CAPEX of the wind power plant
-        OPEX_w : OPEX of the wind power plant
-        CAPEX_s : CAPEX of the solar power plant
-        OPEX_s : OPEX of solar power plant
-        CAPEX_b : CAPEX of the battery
-        OPEX_b : OPEX of the battery
-        CAPEX_sh :  CAPEX of the shared electrical infrastracture
-        OPEX_sh : OPEX of the shared electrical infrastracture
-        wind_WACC : After tax WACC for onshore WT
-        solar_WACC : After tax WACC for solar PV
-        battery_WACC: After tax WACC for stationary storge li-ion batteries
-        tax_rate : Corporate tax rate
-
-        Returns
-        -------
-        CAPEX : Total capital expenditure costs of the HPP
-        OPEX : Operational and maintenance costs of the HPP
-        NPV : Net present value
-        IRR : Internal rate of return
-        NPV_over_CAPEX : NPV over CAPEX
-        mean_AEP : Mean annual energy production
-        LCOE : Levelized cost of energy
-        penalty_lifetime : total penalty
-        """
-
-        N_time = self.N_time
-        life_h = self.life_h
-        use_legacy_finance = (
-            self.technology_schedule is None
-            and self.project_life_y == self.life_y
-            and self.wind_operation_year == 0
-            and self.solar_operation_year == 0
-            and self.battery_operation_year == 0
-            and float(np.asarray(decommissioning_cost_tot_w).item()) == 0
-            and float(np.asarray(decommissioning_cost_tot_s).item()) == 0
-        )
-        life_yr = (
-            int(np.ceil(life_h / N_time)) if use_legacy_finance else self.project_life_y
-        )
-
-        depreciation_yr = self.depreciation_yr
-        depreciation = self.depreciation
-
-        inflation_yr = self.inflation_yr
-        inflation = self.inflation
-        ref_yr_inflation = self.ref_yr_inflation
-
-        phasing_yr = self.phasing_yr
-        phasing_CAPEX = self.phasing_CAPEX
-
-        df = pd.DataFrame()
-
-        df["hpp_t"] = hpp_t_with_deg
-        # df['price_t'] = inputs['price_t_ext']
-        df["penalty_t"] = penalty_t
-        # df['revenue'] = df['hpp_t'] * df['price_t'] - df['penalty_t']
-
-        if use_legacy_finance:
-            df["i_year"] = np.repeat(np.arange(life_yr), N_time)[:life_h]
-        else:
-            df["i_year"] = np.repeat(np.arange(life_yr), 365 * 24)[:life_h]
-
-        # Compute yearly revenues and cashflow
-        revenues = calculate_revenues(price_t_ext, df).values.flatten()
-
-        def _scalar(x):
-            return float(np.asarray(x).item())
-
-        CAPEX_w = _scalar(CAPEX_w)
-        CAPEX_s = _scalar(CAPEX_s)
-        CAPEX_b = _scalar(CAPEX_b)
-        CAPEX_sh = _scalar(CAPEX_sh)
-        legacy_capex_key = "CAPEX" + "_el"
-        if (CAPEX_sh == 0.0) and (legacy_capex_key in kwargs):
-            CAPEX_sh = _scalar(kwargs[legacy_capex_key])
-        OPEX_w = _scalar(OPEX_w)
-        OPEX_s = _scalar(OPEX_s)
-        OPEX_b = _scalar(OPEX_b)
-        OPEX_sh = _scalar(OPEX_sh)
-        legacy_opex_key = "OPEX" + "_el"
-        if (OPEX_sh == 0.0) and (legacy_opex_key in kwargs):
-            OPEX_sh = _scalar(kwargs[legacy_opex_key])
-        wind_WACC = _scalar(wind_WACC)
-        solar_WACC = _scalar(solar_WACC)
-        battery_WACC = _scalar(battery_WACC)
-        decommissioning_cost_tot_w = _scalar(decommissioning_cost_tot_w)
-        decommissioning_cost_tot_s = _scalar(decommissioning_cost_tot_s)
-        CAPEX_sh_fixed = _scalar(CAPEX_sh_fixed)
-        CAPEX_sh_w_land = _scalar(CAPEX_sh_w_land)
-        CAPEX_sh_s_land = _scalar(CAPEX_sh_s_land)
-
-        if use_legacy_finance:
-            return self._compute_legacy(
-                df=df,
-                revenues=revenues,
+    """CAPEX and OPEX vectors of a scheduled wind / solar / battery plant (CAPEX_sh_fixed is unused)."""
+    N = project_life_y
+    zeros = np.zeros(N * HOURS_PER_YEAR)
+    model = finance(life_y=N, technology_schedule=technology_schedule)
+    outputs = dict(
+        zip(
+            model.output_names,
+            model.compute(
+                price_t_ext=zeros,
+                hpp_t_with_deg=zeros,
+                penalty_t=zeros,
                 CAPEX_w=CAPEX_w,
                 CAPEX_s=CAPEX_s,
                 CAPEX_b=CAPEX_b,
@@ -377,587 +509,41 @@ class finance:
                 OPEX_s=OPEX_s,
                 OPEX_b=OPEX_b,
                 OPEX_sh=OPEX_sh,
-                wind_WACC=wind_WACC,
-                solar_WACC=solar_WACC,
-                battery_WACC=battery_WACC,
-                tax_rate=tax_rate,
-            )
-
-        hpp_discount_factor = calculate_WACC(
-            CAPEX_w,
-            CAPEX_s,
-            CAPEX_b,
-            CAPEX_sh,
-            wind_WACC,
-            solar_WACC,
-            battery_WACC,
-        )
-        vectors = build_finance_vectors(
-            technology_schedule=self.technology_schedule,
-            project_life_y=life_yr,
-            CAPEX_w=CAPEX_w,
-            CAPEX_s=CAPEX_s,
-            CAPEX_b=CAPEX_b,
-            CAPEX_sh=CAPEX_sh,
-            OPEX_w=OPEX_w,
-            OPEX_s=OPEX_s,
-            OPEX_b=OPEX_b,
-            OPEX_sh=OPEX_sh,
-            CAPEX_sh_fixed=CAPEX_sh_fixed,
-            CAPEX_sh_w_land=CAPEX_sh_w_land,
-            CAPEX_sh_s_land=CAPEX_sh_s_land,
-            discount_rate=hpp_discount_factor,
-        )
-        CAPEX_vec = vectors["capex_total"]
-        OPEX_project_vec = vectors["opex_total"]
-        OPEX_cashflow_vec = np.insert(OPEX_project_vec, 0, 0)
-        CAPEX = CAPEX_w + CAPEX_s + CAPEX_b + CAPEX_sh
-        OPEX = OPEX_project_vec.max() if OPEX_project_vec.size else 0
-
-        # Build yearly depreciation from each technology deployment year using the
-        # common depreciation curve as local years since commissioning. Payment
-        # phasing changes cash timing, not the asset's depreciation start.
-        depreciation_vec = np.zeros(life_yr + 1)
-        depreciation_assets = [
-            (self.wind_operation_year, CAPEX_w, self.wind_life_y),
-            (self.solar_operation_year, CAPEX_s, self.solar_life_y),
-            (self.battery_operation_year, CAPEX_b, self.battery_life_y),
-        ]
-        depreciation_assets.extend(
-            (year, capex, life_yr - year)
-            for year, capex in vectors["shared_events"].items()
-        )
-        for start_year, capex, component_life_y in depreciation_assets:
-            if (start_year < 0) or (capex <= 0) or (component_life_y <= 0):
-                continue
-            depre_yr_local = np.arange(component_life_y + 1)
-            depre_curve_local = np.interp(depre_yr_local, depreciation_yr, depreciation)
-            depreciation_local = np.diff(capex * depre_curve_local)
-            for local_year, dep_val in enumerate(depreciation_local):
-                global_year = start_year + 1 + local_year
-                if 0 <= global_year <= life_yr:
-                    depreciation_vec[global_year] += dep_val
-
-        decommissioning_vec = np.zeros(life_yr + 1)
-        wind_decom_year = self.wind_operation_year + self.wind_life_y
-        solar_decom_year = self.solar_operation_year + self.solar_life_y
-        if self.wind_enabled and 0 <= wind_decom_year <= life_yr:
-            decommissioning_vec[wind_decom_year] += decommissioning_cost_tot_w
-        if self.solar_enabled and 0 <= solar_decom_year <= life_yr:
-            decommissioning_vec[solar_decom_year] += decommissioning_cost_tot_s
-
-        # len of revenues = years of life
-        iy = (
-            np.arange(len(revenues)) + 1
-        )  # Plus becasue the year zero is added externally in the NPV and IRR calculations
-
-        # Compute inflation, all cahsflow are in nominal prices
-        inflation_index = get_inflation_index(
-            yr=np.arange(
-                len(revenues) + 1
-            ),  # It includes t=0, to compute the reference
-            inflation_yr=inflation_yr,
-            inflation=inflation,
-            ref_yr_inflation=ref_yr_inflation,
-        )
-
-        revenues_mean = revenues.mean()
-
-        # We need to add DEVEX
-        DEVEX = 0
-
-        NPV, IRR = calculate_NPV_IRR_phased(
-            Net_revenue_t=np.insert(revenues, 0, 0),
-            maintenance_cost_per_year=OPEX_cashflow_vec,
-            capex_vector=CAPEX_vec,
-            depreciation_on_each_year=depreciation_vec,
-            tax_rate=tax_rate,
-            discount_rate=hpp_discount_factor,
-            decommissioning_vec=decommissioning_vec,
-            inflation_index=inflation_index,
-        )
-
-        break_even_PPA_price = np.maximum(
-            0,
-            calculate_break_even_PPA_price_phased(
-                df=df,
-                maintenance_cost_per_year=OPEX_cashflow_vec,
-                capex_vector=CAPEX_vec,
-                depreciation_on_each_year=depreciation_vec,
-                tax_rate=tax_rate,
-                discount_rate=hpp_discount_factor,
-                decommissioning_vec=decommissioning_vec,
-                inflation_index=inflation_index,
+                CAPEX_sh_w_land=CAPEX_sh_w_land,
+                CAPEX_sh_s_land=CAPEX_sh_s_land,
+                wind_WACC=discount_rate,
+                solar_WACC=discount_rate,
+                battery_WACC=discount_rate,
+                tax_rate=0,
             ),
         )
-
-        NPV_over_CAPEX = NPV / CAPEX
-
-        level_costs = np.sum(
-            OPEX_project_vec / (1 + hpp_discount_factor) ** iy
-        ) + np.sum(CAPEX_vec / (1 + hpp_discount_factor) ** np.arange(len(CAPEX_vec)))
-        AEP_per_year = df.groupby("i_year").hpp_t.mean() * 365 * 24
-        level_AEP = np.sum(AEP_per_year / (1 + hpp_discount_factor) ** iy)
-
-        mean_AEP_per_year = np.mean(AEP_per_year)
-        if level_AEP > 0:
-            LCOE = level_costs / (level_AEP)  # in Euro/MWh
-        else:
-            LCOE = 1e6
-
-        mean_AEP = mean_AEP_per_year
-
-        penalty_lifetime = df["penalty_t"].sum()
-
-        return (
-            CAPEX,
-            OPEX,
-            revenues_mean,
-            NPV,
-            IRR,
-            NPV_over_CAPEX,
-            LCOE,
-            mean_AEP,
-            penalty_lifetime,
-            break_even_PPA_price,
-            vectors["capex_wind"],
-            vectors["capex_solar"],
-            vectors["capex_battery"],
-            vectors["capex_shared"],
-            CAPEX_vec,
-            vectors["opex_wind"],
-            vectors["opex_solar"],
-            vectors["opex_battery"],
-            vectors["opex_shared"],
-            OPEX_project_vec,
-        )
-
-    def _compute_legacy(
-        self,
-        df,
-        revenues,
-        CAPEX_w,
-        CAPEX_s,
-        CAPEX_b,
-        CAPEX_sh,
-        OPEX_w,
-        OPEX_s,
-        OPEX_b,
-        OPEX_sh,
-        wind_WACC,
-        solar_WACC,
-        battery_WACC,
-        tax_rate,
+    )
+    vectors = {}
+    for name, suffix in (
+        ("wind", "w"),
+        ("solar", "s"),
+        ("battery", "b"),
+        ("shared", "sh"),
     ):
-        """Preserve the original base-case finance calculation exactly."""
-        CAPEX = CAPEX_w + CAPEX_s + CAPEX_b + CAPEX_sh
-        OPEX = OPEX_w + OPEX_s + OPEX_b + OPEX_sh
-        discount_rate = calculate_WACC(
-            CAPEX_w,
-            CAPEX_s,
-            CAPEX_b,
-            CAPEX_sh,
-            wind_WACC,
-            solar_WACC,
-            battery_WACC,
-        )
-        inflation_index_phasing = get_inflation_index(
-            yr=self.phasing_yr,
-            inflation_yr=self.inflation_yr,
-            inflation=self.inflation,
-            ref_yr_inflation=self.ref_yr_inflation,
-        )
-        CAPEX_eq = calculate_CAPEX_phasing(
-            CAPEX=CAPEX,
-            phasing_yr=self.phasing_yr,
-            phasing_CAPEX=self.phasing_CAPEX,
-            discount_rate=discount_rate,
-            inflation_index=inflation_index_phasing,
-        )
-        inflation_index = get_inflation_index(
-            yr=np.arange(len(revenues) + 1),
-            inflation_yr=self.inflation_yr,
-            inflation=self.inflation,
-            ref_yr_inflation=self.ref_yr_inflation,
-        )
-        NPV, IRR = calculate_NPV_IRR(
-            Net_revenue_t=revenues,
-            investment_cost=CAPEX_eq,
-            maintenance_cost_per_year=OPEX,
-            tax_rate=tax_rate,
-            discount_rate=discount_rate,
-            depreciation_yr=self.depreciation_yr,
-            depreciation=self.depreciation,
-            development_cost=0,
-            inflation_index=inflation_index,
-        )
-        break_even_PPA_price = np.maximum(
-            0,
-            calculate_break_even_PPA_price(
-                df=df,
-                CAPEX=CAPEX_eq,
-                OPEX=OPEX,
-                tax_rate=tax_rate,
-                discount_rate=discount_rate,
-                depreciation_yr=self.depreciation_yr,
-                depreciation=self.depreciation,
-                DEVEX=0,
-                inflation_index=inflation_index,
-            ),
-        )
-        iy = np.arange(len(revenues)) + 1
-        level_costs = np.sum(OPEX / (1 + discount_rate) ** iy) + CAPEX
-        AEP_per_year = df.groupby("i_year").hpp_t.mean() * 365 * 24
-        level_AEP = np.sum(AEP_per_year / (1 + discount_rate) ** iy)
-        LCOE = level_costs / level_AEP if level_AEP > 0 else 1e6
-        capex_factor = CAPEX_eq / CAPEX if CAPEX > 0 else 0
+        vectors[f"capex_{name}"] = outputs[f"CAPEX_{suffix}_vec"]
+        vectors[f"opex_{name}"] = outputs[f"OPEX_{suffix}_vec"]
+    vectors["capex_total"] = outputs["CAPEX_vec"]
+    vectors["opex_total"] = outputs["OPEX_vec"]
 
-        def legacy_capex_vector(value):
-            vector = np.zeros(self.project_life_y + 1)
-            vector[0] = value * capex_factor
-            return vector
-
-        capex_w_vec = legacy_capex_vector(CAPEX_w)
-        capex_s_vec = legacy_capex_vector(CAPEX_s)
-        capex_b_vec = legacy_capex_vector(CAPEX_b)
-        capex_sh_vec = legacy_capex_vector(CAPEX_sh)
-        opex_w_vec = np.full(self.project_life_y, OPEX_w)
-        opex_s_vec = np.full(self.project_life_y, OPEX_s)
-        opex_b_vec = np.full(self.project_life_y, OPEX_b)
-        opex_sh_vec = np.full(self.project_life_y, OPEX_sh)
-        return (
-            CAPEX,
-            OPEX,
-            revenues.mean(),
-            NPV,
-            IRR,
-            NPV / CAPEX,
-            LCOE,
-            np.mean(AEP_per_year),
-            df["penalty_t"].sum(),
-            break_even_PPA_price,
-            capex_w_vec,
-            capex_s_vec,
-            capex_b_vec,
-            capex_sh_vec,
-            capex_w_vec + capex_s_vec + capex_b_vec + capex_sh_vec,
-            opex_w_vec,
-            opex_s_vec,
-            opex_b_vec,
-            opex_sh_vec,
-            opex_w_vec + opex_s_vec + opex_b_vec + opex_sh_vec,
-        )
-
-
-class finance_comp(ComponentWrapper):
-    def __init__(self, **insta_inp):
-        model = finance(**insta_inp)
-        legacy_capex_key = "CAPEX" + "_el"
-        legacy_opex_key = "OPEX" + "_el"
-        super().__init__(
-            inputs=[
-                ("price_t_ext", {"shape": [model.life_h]}),
-                ("hpp_t_with_deg", {"shape": [model.life_h], "units": "MW"}),
-                ("penalty_t", {"shape": [model.life_h]}),
-                ("CAPEX_w", {}),
-                ("OPEX_w", {}),
-                ("CAPEX_s", {}),
-                ("OPEX_s", {}),
-                ("CAPEX_b", {}),
-                ("OPEX_b", {}),
-                ("CAPEX_sh", {"val": 0}),
-                ("OPEX_sh", {"val": 0}),
-                ("CAPEX_sh_fixed", {"val": 0}),
-                ("CAPEX_sh_w_land", {"val": 0}),
-                ("CAPEX_sh_s_land", {"val": 0}),
-                (legacy_capex_key, {"val": 0}),
-                (legacy_opex_key, {"val": 0}),
-                ("wind_WACC", {}),
-                ("solar_WACC", {}),
-                ("battery_WACC", {}),
-                ("tax_rate", {}),
-                ("decommissioning_cost_tot_w", {"val": 0}),
-                ("decommissioning_cost_tot_s", {"val": 0}),
-            ],
-            outputs=[
-                ("CAPEX", {}),
-                ("OPEX", {}),
-                ("revenues", {}),
-                ("NPV", {}),
-                ("IRR", {}),
-                ("NPV_over_CAPEX", {}),
-                ("LCOE", {}),
-                ("mean_AEP", {}),
-                ("penalty_lifetime", {}),
-                ("break_even_PPA_price", {}),
-                ("CAPEX_w_vec", {"shape": [model.project_life_y + 1]}),
-                ("CAPEX_s_vec", {"shape": [model.project_life_y + 1]}),
-                ("CAPEX_b_vec", {"shape": [model.project_life_y + 1]}),
-                ("CAPEX_sh_vec", {"shape": [model.project_life_y + 1]}),
-                ("CAPEX_vec", {"shape": [model.project_life_y + 1]}),
-                ("OPEX_w_vec", {"shape": [model.project_life_y]}),
-                ("OPEX_s_vec", {"shape": [model.project_life_y]}),
-                ("OPEX_b_vec", {"shape": [model.project_life_y]}),
-                ("OPEX_sh_vec", {"shape": [model.project_life_y]}),
-                ("OPEX_vec", {"shape": [model.project_life_y]}),
-            ],
-            function=model.compute,
-            partial_options=[{"dependent": False, "val": 0}],
-        )
-
-
-def calculate_NPV_IRR_phased(
-    Net_revenue_t,
-    maintenance_cost_per_year,
-    capex_vector,
-    depreciation_on_each_year,
-    tax_rate,
-    discount_rate,
-    decommissioning_vec,
-    inflation_index,
-):
-    tax_rate = np.asarray(tax_rate).item()
-    EBITDA = (Net_revenue_t - maintenance_cost_per_year) * inflation_index
-    EBIT = EBITDA - depreciation_on_each_year
-
-    Taxes = np.zeros(len(EBIT))
-    for ii in range(1, len(EBIT)):
-        if EBIT[ii] > 0:
-            Taxes[ii] = EBIT[ii] * tax_rate
-
-    Net_income = EBITDA - Taxes
-    Cashflow = Net_income - capex_vector - decommissioning_vec
-    NPV = npf.npv(discount_rate, Cashflow)
-    IRR = npf.irr(Cashflow) if NPV > 0 else 0
-    return NPV, IRR
-
-
-def calculate_break_even_PPA_price_phased(
-    df,
-    maintenance_cost_per_year,
-    capex_vector,
-    depreciation_on_each_year,
-    tax_rate,
-    discount_rate,
-    decommissioning_vec,
-    inflation_index,
-):
-    """Find the break-even constant price using the complete phased cash flow."""
-
-    def objective(price_el):
-        revenues = calculate_revenues(price_el, df).values.flatten()
-        NPV, _ = calculate_NPV_IRR_phased(
-            Net_revenue_t=np.insert(revenues, 0, 0),
-            maintenance_cost_per_year=maintenance_cost_per_year,
-            capex_vector=capex_vector,
-            depreciation_on_each_year=depreciation_on_each_year,
-            tax_rate=tax_rate,
-            discount_rate=discount_rate,
-            decommissioning_vec=decommissioning_vec,
-            inflation_index=inflation_index,
-        )
-        return NPV**2
-
-    result = sp.optimize.minimize(fun=objective, x0=50, method="SLSQP", tol=1e-10)
-    return result.x
-
-
-# -----------------------------------------------------------------------
-# Auxiliar functions for financial modelling
-# -----------------------------------------------------------------------
-
-
-def calculate_NPV_IRR(
-    Net_revenue_t,
-    investment_cost,
-    maintenance_cost_per_year,
-    tax_rate,
-    discount_rate,
-    depreciation_yr,
-    depreciation,
-    development_cost,
-    inflation_index,
-):
-    """A function to estimate the yearly cashflow using the net revenue time series, and the yearly OPEX costs.
-    It then calculates the NPV and IRR using the yearly cashlow, the CAPEX, the WACC after tax, and the tax rate.
-
-    Parameters
-    ----------
-    Net_revenue_t : Net revenue time series
-    investment_cost : Capital costs
-    maintenance_cost_per_year : yearly operation and maintenance costs
-    tax_rate : tax rate
-    discount_rate : Discount rate
-    depreciation_yr : Depreciation curve (x-axis) time in years
-    depreciation : Depreciation curve at the given times
-    development_cost : DEVEX
-    inflation_index : Yearly Inflation index time-sereis
-
-    Returns
-    -------
-    NPV : Net present value
-    IRR : Internal rate of return
-    """
-
-    yr = np.arange(
-        len(Net_revenue_t) + 1
-    )  # extra year to start at 0 and end at end of lifetime.
-    depre = np.interp(yr, depreciation_yr, depreciation)
-
-    # EBITDA: earnings before interest and taxes in nominal prices
-    EBITDA = (Net_revenue_t - maintenance_cost_per_year) * inflation_index[1:]
-
-    # EBIT taxable income
-    depreciation_on_each_year = np.diff(investment_cost * depre)
-    EBIT = EBITDA - depreciation_on_each_year
-
-    # Taxes
-    Taxes = EBIT * tax_rate
-
-    Net_income = EBITDA - Taxes
-    Cashflow = np.insert(Net_income, 0, -investment_cost - development_cost)
-    NPV = npf.npv(discount_rate, Cashflow)
-    if NPV > 0:
-        IRR = npf.irr(Cashflow)
-    else:
-        IRR = 0
-    return NPV, IRR
-
-
-def calculate_WACC(
-    CAPEX_w,
-    CAPEX_s,
-    CAPEX_b,
-    CAPEX_sh=None,
-    wind_WACC=None,
-    solar_WACC=None,
-    battery_WACC=None,
-    **legacy_kwargs,
-):
-    """This function returns the weighted average cost of capital after tax, using solar, wind, and battery
-    WACC. First the shared costs WACC is computed by taking the mean of the WACCs across all technologies.
-    Then the WACC after tax is calculated by taking the weighted sum by the corresponding CAPEX.
-
-    Parameters
-    ----------
-    CAPEX_w : CAPEX of the wind power plant
-    CAPEX_s : CAPEX of the solar power plant
-    CAPEX_b : CAPEX of the battery
-    CAPEX_sh : CAPEX of the shared electrical costs
-    wind_WACC : After tax WACC for onshore WT
-    solar_WACC : After tax WACC for solar PV
-    battery_WACC : After tax WACC for stationary storge li-ion batteries
-
-    Returns
-    -------
-    WACC_after_tax : WACC after tax
-    """
-
-    # Backward-compatible alias for legacy shared CAPEX keyword.
-    legacy_shared_key = "CAPEX" + "_el"
-    if (CAPEX_sh is None) and (legacy_shared_key in legacy_kwargs):
-        CAPEX_sh = legacy_kwargs[legacy_shared_key]
-    if CAPEX_sh is None:
-        CAPEX_sh = 0
-
-    # Weighted average cost of capital
-    WACC_after_tax = (
-        CAPEX_w * wind_WACC
-        + CAPEX_s * solar_WACC
-        + CAPEX_b * battery_WACC
-        + CAPEX_sh * (wind_WACC + solar_WACC + battery_WACC) / 3
-    ) / (CAPEX_w + CAPEX_s + CAPEX_b + CAPEX_sh)
-    return WACC_after_tax
-
-
-def calculate_revenues(price_el, df):
-    df["revenue"] = (
-        df["hpp_t"] * np.broadcast_to(price_el, df["hpp_t"].shape) - df["penalty_t"]
+    # Years in which shared CAPEX is spent
+    land = {"wind": float(CAPEX_sh_w_land), "solar": float(CAPEX_sh_s_land)}
+    shared = shared_infrastructure(
+        technology_schedule,
+        CAPEX=float(CAPEX_sh),
+        OPEX=float(OPEX_sh),
+        land={name: cost for name, cost in land.items() if name in technology_schedule},
+        end_year=N,
     )
-    return df.groupby("i_year").revenue.mean() * 365 * 24
-
-
-def calculate_break_even_PPA_price(
-    df,
-    CAPEX,
-    OPEX,
-    tax_rate,
-    discount_rate,
-    depreciation_yr,
-    depreciation,
-    DEVEX,
-    inflation_index,
-):
-    def fun(price_el):
-        revenues = calculate_revenues(price_el, df)
-        NPV, _ = calculate_NPV_IRR(
-            Net_revenue_t=revenues.values.flatten(),
-            investment_cost=CAPEX,
-            maintenance_cost_per_year=OPEX,
-            tax_rate=tax_rate,
-            discount_rate=discount_rate,
-            depreciation_yr=depreciation_yr,
-            depreciation=depreciation,
-            development_cost=DEVEX,
-            inflation_index=inflation_index,
-        )
-        return NPV**2
-
-    out = sp.optimize.minimize(fun=fun, x0=50, method="SLSQP", tol=1e-10)
-    return out.x
-
-
-def calculate_CAPEX_phasing(
-    CAPEX,
-    phasing_yr,
-    phasing_CAPEX,
-    discount_rate,
-    inflation_index,
-):
-    """This function calulates the equivalent net present value CAPEX given a early paying "phasing" approach.
-
-    Parameters
-    ----------
-    CAPEX : CAPEX
-    phasing_yr : Yearly early paying of CAPEX curve. x-axis, time in years.
-    phasing_CAPEX : Yearly early paying of CAPEX curve. Shares will be normalized to sum the CAPEX.
-    discount_rate : Discount rate for present value calculation
-    inflation_index : Inflation index time series at the phasing_yr years. Accounts for inflation.
-
-    Returns
-    -------
-    CAPEX_eq : Present value equivalent CAPEX
-    """
-
-    phasing_CAPEX = inflation_index * CAPEX * phasing_CAPEX / np.sum(phasing_CAPEX)
-    CAPEX_eq = np.sum(
-        [
-            phasing_CAPEX[ii] / (1 + discount_rate) ** yr
-            for ii, yr in enumerate(phasing_yr)
-        ]
-    )
-
-    return CAPEX_eq
-
-
-def get_inflation_index(yr, inflation_yr, inflation, ref_yr_inflation=0):
-    """This function calulates the inflation index time series.
-
-    Parameters
-    ----------
-    yr : Years for eavaluation of the  inflation index
-    inflation_yr : Yearly inflation curve. x-axis, time in years. To be used in interpolation.
-    inflation : Yearly inflation curve.  To be used in interpolation.
-    ref_yr_inflation : Referenece year, at which the inflation index takes value of 1.
-
-    Returns
-    -------
-    inflation_index : inflation index time series at yr
-    """
-    infl = np.interp(yr, inflation_yr, inflation)
-
-    ind_ref = np.where(np.array(yr) == ref_yr_inflation)[0]
-    inflation_index = np.cumprod(1 + np.array(infl))
-    inflation_index = inflation_index / inflation_index[ind_ref]
-
-    return inflation_index
+    vectors["shared_events"] = {}
+    for t in shared.values():
+        if t["CAPEX"] > 0:
+            year = t["deployment_year"]
+            vectors["shared_events"][year] = (
+                vectors["shared_events"].get(year, 0.0) + t["CAPEX"]
+            )
+    return vectors

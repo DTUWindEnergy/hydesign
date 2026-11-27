@@ -11,7 +11,7 @@ from hydesign.costs.costs import shared_cost_comp as shared_cost
 from hydesign.costs.costs import wpp_cost_comp as wpp_cost
 from hydesign.ems.ems_hifi import ems_comp as ems
 from hydesign.examples import examples_filepath
-from hydesign.finance.finance_hifi_ems import finance_comp as finance
+from hydesign.finance.finance import finance_comp as finance
 
 
 class hpp_model(hpp_base):
@@ -220,6 +220,10 @@ class hpp_model(hpp_base):
             (
                 "finance",
                 finance(
+                    use_case="HiFiEMS",
+                    sink_cash_flows_before_year_zero=sim_pars.get(
+                        "sink_cash_flows_before_year_zero", False
+                    ),
                     parameter_dict=parameter_dict,
                     depreciation_yr=sim_pars["depreciation_yr"],
                     depreciation=sim_pars["depreciation"],
