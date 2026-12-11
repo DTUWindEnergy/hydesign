@@ -71,6 +71,12 @@ Explanations of hydesign's core objects can be found in the following tutorials:
 
         :doc:`Open HiFi EMS Tutorial <notebooks/HiFiEMS>`
 
+    .. grid-item-card:: Financial Model
+
+        How NPV, IRR, break-even prices and levelized costs are computed.
+
+        :doc:`Open the Financial Model <finance_formulation>`
+
     .. grid-item-card:: Changelog
 
         See the latest features, improvements, and fixes.
@@ -83,6 +89,7 @@ Explanations of hydesign's core objects can be found in the following tutorials:
    installation
    how_to_cite
    tutorials/index
+   finance_formulation
    publications/index
    notebooks/ChangeLog
    api_reference

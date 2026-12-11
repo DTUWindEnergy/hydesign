@@ -12,6 +12,7 @@ from hydesign.costs.costs import wpp_cost_comp as wpp_cost
 from hydesign.ems.ems_hifi import ems_comp as ems
 from hydesign.examples import examples_filepath
 from hydesign.finance.finance import finance_comp as finance
+from hydesign.finance.finance import finance_options
 
 
 class hpp_model(hpp_base):
@@ -221,13 +222,11 @@ class hpp_model(hpp_base):
                 "finance",
                 finance(
                     use_case="HiFiEMS",
-                    sink_cash_flows_before_year_zero=sim_pars.get(
-                        "sink_cash_flows_before_year_zero", False
-                    ),
+                    **finance_options(sim_pars),
                     parameter_dict=parameter_dict,
                     depreciation_yr=sim_pars["depreciation_yr"],
                     depreciation=sim_pars["depreciation"],
-                    inflation_yr=sim_pars["inflation_yr"],
+                    inflation_yr=sim_pars.get("inflation_yr", 0),
                     inflation=sim_pars["inflation"],
                     ref_yr_inflation=sim_pars["ref_yr_inflation"],
                     phasing_yr=sim_pars["phasing_yr"],
@@ -261,6 +260,8 @@ class hpp_model(hpp_base):
             "NPV [MEuro]",
             "IRR",
             "LCOE [Euro/MWh]",
+            "LCOE nominal [Euro/MWh]",
+            "WACC real [-]",
             "Revenues [MEuro]",
             "CAPEX [MEuro]",
             "OPEX [MEuro]",
@@ -327,7 +328,9 @@ class hpp_model(hpp_base):
         prob['NPV_over_CAPEX'] : Net present value over the capital expenditures
         prob['NPV'] : Net present value
         prob['IRR'] : Internal rate of return
-        prob['LCOE'] : Levelized cost of energy
+        prob['LCOE'] : Levelized cost of energy (real)
+        prob['LCOE_nominal'] : Levelized cost of energy (nominal)
+        prob['WACC_real'] : Real WACC
         prob['CAPEX'] : Total capital expenditure costs of the HPP
         prob['OPEX'] : Operational and maintenance costs of the HPP
         prob['penalty_lifetime'] : Lifetime penalty
@@ -394,6 +397,8 @@ class hpp_model(hpp_base):
                 prob["NPV"] / 1e6,
                 prob["IRR"],
                 prob["LCOE"],
+                prob["LCOE_nominal"],
+                prob["WACC_real"],
                 prob["revenues"] / 1e6,
                 prob["CAPEX"] / 1e6,
                 prob["OPEX"] / 1e6,

@@ -85,6 +85,7 @@ H2_transportation_cost: 5 #[EUR/kg/km] transportation can be through pipelines o
 # https://joint-research-centre.ec.europa.eu/system/files/2021-06/jrc124206_assessment_of_hydrogen_delivery_options.pdf
 H2_transportation_distance: 0 #[km]
 penalty_factor_H2: 0 #[Eur/kg] This is the penalty price for not meeting the demand of hydrogen in an hour, for infinite H2 offtake this value becomes ZERO
+grid_price_factor: 1.2 # [-] P2X bidirectional: grid power for the electrolyser costs this factor times the spot price
 electrolyzer_eff_curve_name: 'PEM electrolyzer simple'
 # electrolyzer_eff_curve_name: 'Alkaline electrolyzer H2 production'
 # The storage size can be kept as zero when there is no storage

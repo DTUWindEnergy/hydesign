@@ -1,0 +1,7 @@
+/* Scroll wide display equations horizontally instead of overflowing the page */
+div.math,
+mjx-container[display="true"] {
+    overflow-x: auto;
+    overflow-y: hidden;
+    max-width: 100%;
+}

@@ -109,3 +109,11 @@ hydesign = [
 version_scheme = "only-version"
 local_scheme = "no-local-version"
 version_file = "hydesign/_version.py"
+
+[tool.pytest.ini_options]
+# Warnings raised inside dependencies, not fixable in hydesign
+filterwarnings = [
+    "ignore:Using random_state is deprecated::smt",
+    "ignore:DatetimeIndex.dayofyear is deprecated::pvlib",
+    "ignore:'where' used without 'out'::numpoly",
+]

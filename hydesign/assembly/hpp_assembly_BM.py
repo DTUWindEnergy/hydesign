@@ -19,6 +19,7 @@ from hydesign.costs.costs import wpp_cost_comp as wpp_cost
 from hydesign.ems.ems_BM import ems_comp as ems
 from hydesign.ems.ems_BM import ems_long_term_operation_comp as ems_long_term_operation
 from hydesign.finance.finance import finance_comp as finance
+from hydesign.finance.finance import finance_options
 from hydesign.pv.pv import pvp_comp as pvp
 from hydesign.pv.pv import pvp_with_degradation_comp as pvp_with_degradation
 from hydesign.weather.weather import ABL_comp as ABL
@@ -287,15 +288,13 @@ class hpp_model(hpp_base):
                 "finance",
                 finance(
                     use_case="BM",
-                    sink_cash_flows_before_year_zero=sim_pars.get(
-                        "sink_cash_flows_before_year_zero", False
-                    ),
+                    **finance_options(sim_pars),
                     N_time=N_time,
                     # Depreciation curve
                     depreciation_yr=sim_pars["depreciation_yr"],
                     depreciation=sim_pars["depreciation"],
                     # Inflation curve
-                    inflation_yr=sim_pars["inflation_yr"],
+                    inflation_yr=sim_pars.get("inflation_yr", 0),
                     inflation=sim_pars["inflation"],
                     ref_yr_inflation=sim_pars["ref_yr_inflation"],
                     # Early paying or CAPEX Phasing
@@ -351,6 +350,8 @@ class hpp_model(hpp_base):
             # 'revenues_without_deg [MEuro]',
             "Revenues [MEuro]",
             "LCOE [Euro/MWh]",
+            "LCOE nominal [Euro/MWh]",
+            "WACC real [-]",
             "CAPEX [MEuro]",
             "OPEX [MEuro]",
             "Wind CAPEX [MEuro]",
@@ -438,7 +439,9 @@ class hpp_model(hpp_base):
         prob['NPV'] : Net present value
         prob['IRR'] : Internal rate of return
                     prob['revenues'] : Net revenue of HPP
-        prob['LCOE'] : Levelized cost of energy
+        prob['LCOE'] : Levelized cost of energy (real)
+        prob['LCOE_nominal'] : Levelized cost of energy (nominal)
+        prob['WACC_real'] : Real WACC
         prob['CAPEX'] : Total capital expenditure costs of the HPP
         prob['OPEX'] : Operational and maintenance costs of the HPP
         prob['penalty_lifetime'] : Lifetime penalty
@@ -523,6 +526,8 @@ class hpp_model(hpp_base):
                 # prob['revenues_without_deg']/1e6,
                 prob["revenues"] / 1e6,
                 prob["LCOE"],
+                prob["LCOE_nominal"],
+                prob["WACC_real"],
                 prob["CAPEX"] / 1e6,
                 prob["OPEX"] / 1e6,
                 prob.get_val("CAPEX_w") / 1e6,

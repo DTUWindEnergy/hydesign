@@ -9,7 +9,6 @@ import math
 import numpy as np
 import pandas as pd
 import rainflow
-from numpy import matlib as mb
 
 # import random
 # import matplotlib.pyplot as pltfrom docplex.mp.model import Model

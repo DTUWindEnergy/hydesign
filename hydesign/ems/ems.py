@@ -1719,7 +1719,7 @@ def operation_solar_batt_deg(
     H_df.loc[~H_df["peak"], "hpp_t_with_deg"] = 0
 
     N_days = 7
-    H_df_week = H_df.resample(f"{N_days}d").sum()
+    H_df_week = H_df.resample(f"{N_days}D").sum()
 
     e_peak_day_expected = n_full_power_hours_expected_per_day_at_peak_price * G_MW
     e_peak_period_expected = e_peak_day_expected * N_days

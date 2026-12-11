@@ -11,7 +11,10 @@ Conventions used throughout
   which the inflation index is 1 (prices given in "real" money are prices of
   that year) and the year to which all values are discounted (NPV is a value
   in year zero). It is given on the project timeline, so a plant deployed in 2020
-  (project year 0) and valued in 2026 has ``ref_yr_inflation = 6``.
+  (project year 0) and valued in 2026 has ``ref_yr_inflation = 6``. Cash flows
+  before year zero are compounded to year zero, or left out with
+  ``sink_cash_flows_before_year_zero``; NPV and IRR are of the cash flows from
+  year zero on.
 * **Real and nominal.** All prices and costs given to the model are real
   (year-zero money). They are converted to nominal money with the inflation
   index before taxes are computed.
@@ -46,7 +49,11 @@ def get_inflation_index(yr, inflation_yr, inflation, ref_yr_inflation=0):
     -------
     inflation_index : inflation index time series at yr
     """
-    infl = np.interp(yr, inflation_yr, inflation)
+    inflation = np.atleast_1d(np.asarray(inflation, dtype=float))
+    if inflation.size == 1:  # constant inflation
+        infl = np.full(np.shape(yr), inflation[0])
+    else:
+        infl = np.interp(yr, np.atleast_1d(inflation_yr), inflation)
 
     ind_ref = np.where(np.array(yr) == ref_yr_inflation)[0]
     inflation_index = np.cumprod(1 + np.array(infl))
@@ -169,9 +176,9 @@ def technology_vectors(
 
     Returns
     -------
-    dict with ``years`` and the vectors ``CAPEX_vec`` (payments), ``CAPEX_deployment_vec``
-    (all CAPEX in the deployment year), ``OPEX_vec``, ``decommissioning_vec`` and
-    ``depreciation_share_vec`` (share of the CAPEX depreciated each year)
+    dict with ``years`` and the vectors ``CAPEX_vec`` (payments), ``OPEX_vec``,
+    ``decommissioning_vec`` and ``depreciation_share_vec`` (share of the CAPEX
+    depreciated each year)
     """
     years = np.arange(min(min(capex_phasing["years"]), 0), lifetime + 1)
     CAPEX_vec = np.zeros(len(years))
@@ -185,7 +192,6 @@ def technology_vectors(
     return dict(
         years=years,
         CAPEX_vec=CAPEX_vec,
-        CAPEX_deployment_vec=CAPEX * (years == 0),
         OPEX_vec=OPEX * operating,
         decommissioning_vec=decommissioning * (years == lifetime),
         depreciation_share_vec=depreciation_share_vec,
@@ -239,12 +245,14 @@ def shared_infrastructure(technologies, CAPEX, OPEX, land, end_year):
     return shared
 
 
-def fold_to_year_0(values, timeline, discount_rate):
-    """Values on the years ``0..end`` of the timeline. Values before year 0 (e.g.
-    early CAPEX payments) are compounded to year 0 with the discount rate."""
-    before = timeline < 0
+def fold_to_year(values, timeline, year, discount_rate):
+    """Values on the years ``year..end`` of the timeline; values before ``year`` are
+    compounded to ``year`` with the discount rate."""
+    before = timeline < year
     folded = np.array(values[~before], dtype=float)
-    folded[0] += np.sum(values[before] * (1 + discount_rate) ** -timeline[before])
+    folded[0] += np.sum(
+        values[before] * (1 + discount_rate) ** (year - timeline[before])
+    )
     return folded
 
 

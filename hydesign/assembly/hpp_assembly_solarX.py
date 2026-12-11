@@ -13,6 +13,7 @@ from hydesign.cpv.cpv import cpv_comp as cpv
 from hydesign.cst.cst import cst_comp as cst
 from hydesign.ems.EmsSolarX import EmsSolarX_comp as EmsSolarX
 from hydesign.finance.finance import finance_comp as finance_solarX
+from hydesign.finance.finance import finance_options
 from hydesign.h2.h2 import BiogasH2_comp as BiogasH2
 from hydesign.sf.sf import sf_comp as sf
 
@@ -256,15 +257,13 @@ class hpp_model_solarX(hpp_base):
                 "finance_solarX",
                 finance_solarX(
                     use_case="solarX",
-                    sink_cash_flows_before_year_zero=sim_pars.get(
-                        "sink_cash_flows_before_year_zero", False
-                    ),
+                    **finance_options(sim_pars),
                     N_time=N_time,
                     # Depreciation curve
                     depreciation_yr=sim_pars["depreciation_yr"],
                     depreciation=sim_pars["depreciation"],
                     # Inflation curve
-                    inflation_yr=sim_pars["inflation_yr"],
+                    inflation_yr=sim_pars.get("inflation_yr", 0),
                     inflation=sim_pars["inflation"],
                     ref_yr_inflation=sim_pars["ref_yr_inflation"],
                     # Early paying or CAPEX Phasing
@@ -326,6 +325,8 @@ class hpp_model_solarX(hpp_base):
             "NPV [MEuro]",
             "IRR",
             "LCOE [Euro/MWh]",
+            "LCOE nominal [Euro/MWh]",
+            "WACC real [-]",
             "LCOVE [Euro/MWh]",
             "Revenues [MEuro]",
             "CAPEX [MEuro]",
@@ -407,7 +408,9 @@ class hpp_model_solarX(hpp_base):
         prob['NPV_over_CAPEX'] : Net present value over the capital expenditures
         prob['NPV'] : Net present value
         prob['IRR'] : Internal rate of return
-        prob['LCOE'] : Levelized cost of energy
+        prob['LCOE'] : Levelized cost of energy (real)
+        prob['LCOE_nominal'] : Levelized cost of energy (nominal)
+        prob['WACC_real'] : Real WACC
         prob['CAPEX'] : Total capital expenditure costs of the HPP
         prob['OPEX'] : Operational and maintenance costs of the HPP
         prob['penalty_lifetime'] : Lifetime penalty
@@ -533,6 +536,8 @@ class hpp_model_solarX(hpp_base):
                 prob["NPV"] * self.tower_num / 1e6,
                 prob["IRR"],
                 prob["LCOE"],
+                prob["LCOE_nominal"],
+                prob["WACC_real"],
                 prob["lcove"],
                 prob["revenues"] * self.tower_num / 1e6,
                 prob["CAPEX"] * self.tower_num / 1e6,

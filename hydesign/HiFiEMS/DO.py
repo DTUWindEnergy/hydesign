@@ -11,7 +11,6 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 from docplex.mp.model import Model
-from numpy import matlib as mb
 
 from hydesign.HiFiEMS.utils import DataReaderBase
 

@@ -17,6 +17,7 @@ from hydesign.ems.ems_P2MeOH_bidirectional import (
     ems_P2MeOH_bidirectional_comp as ems_P2MeOH_bidirectional,
 )
 from hydesign.finance.finance import finance_comp as finance_P2MeOH_bidirectional
+from hydesign.finance.finance import finance_options
 from hydesign.pv.pv import pvp_comp as pvp  # , pvp_with_degradation
 from hydesign.weather.weather import ABL_comp as ABL
 from hydesign.wind.wind import (
@@ -214,15 +215,13 @@ class hpp_model_P2MeOH_bidirectional(hpp_base):
                 "finance_P2MeOH_bidirectional",
                 finance_P2MeOH_bidirectional(
                     use_case="P2MeOH_bidirectional",
-                    sink_cash_flows_before_year_zero=sim_pars.get(
-                        "sink_cash_flows_before_year_zero", False
-                    ),
+                    **finance_options(sim_pars),
                     N_time=N_time,
                     # Depreciation curve
                     depreciation_yr=sim_pars["depreciation_yr"],
                     depreciation=sim_pars["depreciation"],
                     # Inflation curve
-                    inflation_yr=sim_pars["inflation_yr"],
+                    inflation_yr=sim_pars.get("inflation_yr", 0),
                     inflation=sim_pars["inflation"],
                     ref_yr_inflation=sim_pars["ref_yr_inflation"],
                     # Early paying or CAPEX Phasing
@@ -290,6 +289,8 @@ class hpp_model_P2MeOH_bidirectional(hpp_base):
             "NPV",
             "IRR",
             "LCOE",
+            "LCOE_nominal",
+            "WACC_real",
             "LCOgreenMeOH",
             "LCOgridMeOH",
             "Revenue",
@@ -394,7 +395,9 @@ class hpp_model_P2MeOH_bidirectional(hpp_base):
         prob['NPV_over_CAPEX'] : Net present value over the capital expenditures
         prob['NPV'] : Net present value
         prob['IRR'] : Internal rate of return
-        prob['LCOE'] : Levelized cost of energy
+        prob['LCOE'] : Levelized cost of energy (real)
+        prob['LCOE_nominal'] : Levelized cost of energy (nominal)
+        prob['WACC_real'] : Real WACC
         prob['LCOgreenMeOH'] : Levelized cost of green methanol
         prob['LCOgridMeOH'] : Levelized cost of grid methanol
         prob['Revenue'] : Revenue of HPP
@@ -488,6 +491,8 @@ class hpp_model_P2MeOH_bidirectional(hpp_base):
             prob["NPV"] / 1e6,
             prob["IRR"],
             prob["LCOE"],
+            prob["LCOE_nominal"],
+            prob["WACC_real"],
             prob["LCOgreenMeOH"],
             prob["LCOgridMeOH"],
             prob["Revenue"] / 1e6,

@@ -100,6 +100,7 @@ H2_transportation_cost: 5 #[EUR/kg/km] transportation can be through pipelines o
 # https://joint-research-centre.ec.europa.eu/system/files/2021-06/jrc124206_assessment_of_hydrogen_delivery_options.pdf
 H2_transportation_distance: 0 #[km]
 penalty_factor_H2: 0 #[Eur/kg] This is the penalty price for not meeting the demand of hydrogen in an hour, for infinite H2 offtake this value becomes ZERO
+grid_price_factor: 1.2 # [-] P2X bidirectional: grid power for the electrolyser costs this factor times the spot price
 electrolyzer_eff_curve_name: 'PEM electrolyzer H2 production' # Efficiency curve for PEM electrolyzer -  (https://doi.org/10.1016/j.ijhydene.2016.12.145)
 electrolyzer_eff_curve_type: 'production'  # 'efficiency' or 'production' curves are supported. For efficiency curves also the high heat value, hhv nees to be set
 # electrolyzer_eff_curve_name: 'Alkaline electrolyzer H2 production' # Efficiency curve for ALkaline electrolyzer - (10.1109/PowerTech55446.2023.10202860)
@@ -130,10 +131,15 @@ ptg_WACC: 0.08      # After tax WACC for P2H plant
 phasing_yr: [-1,0]
 phasing_CAPEX: [1,1] # shares will be normalized to sum the CAPEX
 
-# Inflation will be linearly interpolated at integer year values
+# Inflation will be linearly interpolated at integer year values (or give one value, e.g. inflation: 0.02, for constant inflation)
 inflation_yr: [-3,    0,    1,   25]
 inflation: [ 0.10, 0.10, 0.06, 0.06]
 ref_yr_inflation: 0 # inflation index is computed with respect to this year
+# Optional finance switches (defaults shown):
+# sink_cash_flows_before_year_zero: false       # NPV, IRR, break-even only of cash flows from year zero on
+# LCOE_include_decommissioning: false           # include decommissioning costs in the LCOE
+# LCOE_pre_tax_WACC: false                      # discount the LCOE with WACC / (1 - tax_rate)
+# LCOE_sink_cash_flows_before_year_zero: false  # LCOE of the costs and energy from year zero on
 
 # depreciation
 depreciation_yr: [0, 25]

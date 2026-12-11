@@ -747,9 +747,13 @@ def load_evaluation_BM():
 
 def test_evaluation_BM():
     evaluation_metrics = run_evaluation_BM()[1].to_numpy().squeeze()
-    loaded_metrics = load_evaluation_BM().to_numpy().squeeze()
+    loaded = load_evaluation_BM()
+    loaded_metrics = loaded.to_numpy().squeeze()
     for i in range(len(loaded_metrics)):
-        np.testing.assert_allclose(evaluation_metrics[i], loaded_metrics[i], rtol=1e-02)
+        rtol = 1e-03 if loaded.index[i].startswith("Break-even") else 1e-04
+        np.testing.assert_allclose(
+            evaluation_metrics[i], loaded_metrics[i], rtol=rtol, err_msg=loaded.index[i]
+        )
 
 
 # ------------------------------------------------------------------------------------------------

@@ -47,6 +47,7 @@ class ems_P2X_bidirectional:
     penalty_factor_H2: Penalty for not meeting hydrogen demand in an hour
     eff_curve: Hydrogen production efficiency curve,
     min_power_standby: minimum percentage of rated electrolyzer power to maintain standby state,
+    grid_price_factor: Grid power for the electrolyser costs this factor times the spot price,
     ramp_up_limit_t: ramp up limits of electrolyzer,
     ramp_down_limit_t: ramp down limits of electrolyzer,
 
@@ -85,6 +86,7 @@ class ems_P2X_bidirectional:
         hhv=None,
         penalty_factor_H2=None,
         min_power_standby=None,
+        grid_price_factor=1.2,
     ):
 
         # super().__init__()
@@ -101,6 +103,7 @@ class ems_P2X_bidirectional:
         self.hhv = hhv
         self.penalty_factor_H2 = penalty_factor_H2
         self.min_power_standby = min_power_standby
+        self.grid_price_factor = grid_price_factor
 
         # def setup(self):
         self.inputs = [
@@ -367,6 +370,7 @@ class ems_P2X_bidirectional:
             penalty_factor_H2=penalty_factor_H2,
             eff_curve=self.eff_curve,
             min_power_standby=min_power_standby,
+            grid_price_factor=self.grid_price_factor,
             # ramp_up_limit_t = WSPr_df.ramp_up_limit_t,
             # ramp_down_limit_t = WSPr_df.ramp_down_limit_t,
             load_min_penalty_factor=self.load_min_penalty_factor,
@@ -462,6 +466,7 @@ def ems_cplex_P2X_bidirectional(
     penalty_factor_H2,
     eff_curve,
     min_power_standby,
+    grid_price_factor,
     # ramp_up_limit_t,
     # ramp_down_limit_t,
     load_min_penalty_factor=1e6,
@@ -536,6 +541,7 @@ def ems_cplex_P2X_bidirectional(
             penalty_factor_H2=penalty_factor_H2,
             eff_curve=eff_curve,
             min_power_standby=min_power_standby,
+            grid_price_factor=grid_price_factor,
             # ramp_up_limit_t = ramp_up_limit_t_sel,
             # ramp_down_limit_t = ramp_down_limit_t_sel,
             load_min_penalty_factor=load_min_penalty_factor,
@@ -597,6 +603,7 @@ def ems_cplex_parts_P2X_bidirectional(
     penalty_factor_H2,
     eff_curve,
     min_power_standby,
+    grid_price_factor,
     # ramp_up_limit_t,
     # ramp_down_limit_t,
     load_min_penalty_factor=1e6,
@@ -630,6 +637,7 @@ def ems_cplex_parts_P2X_bidirectional(
     penalty_factor_H2: Penalty on not meeting hydrogen demand in an hour
     eff_curve: Hydrogen production efficiency curve,
     min_power_standby: minimum percentage of rated electrolyzer power to maintain standby state,
+    grid_price_factor: Grid power for the electrolyser costs this factor times the spot price,
     ramp_up_limit_t: ramp up limits of electrolyzer,
     ramp_down_limit_t: ramp down limits of electrolyzer,
     load_min_penalty_factor: penalty factor for not meeting minimum electrolyzer standby power
@@ -735,7 +743,7 @@ def ems_cplex_parts_P2X_bidirectional(
         mdl.sum(
             price_ts[t] * P_HPP_t[t]
             + price_H2 * m_H2_offtake_t[t]
-            - 1.5 * price_ts[t] * P_ptg_grid_t[t]
+            - grid_price_factor * price_ts[t] * P_ptg_grid_t[t]
             for t in time
         )
         - penalty  # Add cost for rapid charge-discharge for limiting the battery life use

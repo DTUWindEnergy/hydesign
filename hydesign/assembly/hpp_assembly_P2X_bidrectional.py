@@ -12,6 +12,7 @@ from hydesign.costs.costs import shared_cost_comp as shared_cost
 from hydesign.costs.costs import wpp_cost_comp as wpp_cost
 from hydesign.ems.ems_P2X_bidirectional import ems_P2X_bidirectional_comp as ems
 from hydesign.finance.finance import finance_comp as finance
+from hydesign.finance.finance import finance_options
 from hydesign.pv.pv import pvp_comp as pvp
 from hydesign.weather.weather import ABL_comp as ABL
 from hydesign.wind.wind import genericWake_surrogate_comp as genericWake_surrogate
@@ -108,6 +109,7 @@ class hpp_model_P2X_bidirectional(hpp_model_P2X):
                     hhv=sim_pars["hhv"],
                     penalty_factor_H2=sim_pars["penalty_factor_H2"],
                     min_power_standby=sim_pars["min_power_standby"],
+                    grid_price_factor=sim_pars.get("grid_price_factor", 1.2),
                 ),
             ),
             (
@@ -180,18 +182,17 @@ class hpp_model_P2X_bidirectional(hpp_model_P2X):
                 "finance",
                 finance(
                     use_case="P2X_bidirectional",
-                    sink_cash_flows_before_year_zero=sim_pars.get(
-                        "sink_cash_flows_before_year_zero", False
-                    ),
+                    **finance_options(sim_pars),
                     N_time=N_time,
                     depreciation_yr=sim_pars["depreciation_yr"],
                     depreciation=sim_pars["depreciation"],
-                    inflation_yr=sim_pars["inflation_yr"],
+                    inflation_yr=sim_pars.get("inflation_yr", 0),
                     inflation=sim_pars["inflation"],
                     ref_yr_inflation=sim_pars["ref_yr_inflation"],
                     phasing_yr=sim_pars["phasing_yr"],
                     phasing_CAPEX=sim_pars["phasing_CAPEX"],
                     price_H2=sim_pars["price_H2"],
+                    grid_price_factor=sim_pars.get("grid_price_factor", 1.2),
                     wind_WACC=sim_pars["wind_WACC"],
                     solar_WACC=sim_pars["solar_WACC"],
                     battery_WACC=sim_pars["battery_WACC"],
@@ -234,6 +235,8 @@ class hpp_model_P2X_bidirectional(hpp_model_P2X):
             "NPV [MEuro]",
             "IRR",
             "LCOE [Euro/MWh]",
+            "LCOE nominal [Euro/MWh]",
+            "WACC real [-]",
             "LCOH [Euro/kg]",
             "Revenue [MEuro]",
             "CAPEX [MEuro]",
@@ -326,7 +329,9 @@ class hpp_model_P2X_bidirectional(hpp_model_P2X):
         prob['NPV_over_CAPEX'] : Net present value over the capital expenditures
         prob['NPV'] : Net present value
         prob['IRR'] : Internal rate of return
-        prob['LCOE'] : Levelized cost of energy
+        prob['LCOE'] : Levelized cost of energy (real)
+        prob['LCOE_nominal'] : Levelized cost of energy (nominal)
+        prob['WACC_real'] : Real WACC
         prob['LCOH'] : Levelized cost of hydrogen
         prob['Revenue'] : Revenue of HPP
         prob['CAPEX'] : Total capital expenditure costs of the HPP
@@ -416,6 +421,8 @@ class hpp_model_P2X_bidirectional(hpp_model_P2X):
                 prob["NPV"] / 1e6,
                 prob["IRR"],
                 prob["LCOE"],
+                prob["LCOE_nominal"],
+                prob["WACC_real"],
                 prob["LCOH"],
                 prob["Revenue"] / 1e6,
                 prob["CAPEX"] / 1e6,

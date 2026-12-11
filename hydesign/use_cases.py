@@ -92,10 +92,11 @@ def mean_yearly(x, r):
 
 
 def levelized(costs_per_year, first_costs, production_per_year, rate, r):
-    """(first costs + discounted yearly costs) / discounted production."""
-    discount = (1 + rate) ** r["iy"]
-    level_costs = np.sum(costs_per_year / discount) + first_costs
-    level_production = np.sum(production_per_year / discount)
+    """Real levelized cost: real costs (first costs in year 0) / production,
+    discounted with the real rate given by the nominal rate and the inflation."""
+    discount = r["inflation_index"] * (1 + rate) ** -np.arange(len(r["iy"]) + 1)
+    level_costs = first_costs * discount[0] + np.sum(costs_per_year * discount[1:])
+    level_production = np.sum(production_per_year * discount[1:])
     if level_production > 0:
         return level_costs / level_production
     return 1e6
@@ -187,7 +188,6 @@ def power_BM(v):
 def extra_outputs_BM(v, r):
     return {
         "revenues_without_deg": np.mean(r["yearly"](revenue_BM_without_deg(v))),
-        "break_even_PPA_price": np.array([50.0]),
     }
 
 
@@ -225,7 +225,7 @@ BM = dict(
         revenue=revenue_BM,
         penalty="penalty_t",
         AEP=power_BM,
-        break_even={},
+        break_even={"break_even_PPA_price": ("price_t_ext", 50)},
         extra_outputs=extra_outputs_BM,
         outputs=[
             "CAPEX",
@@ -374,11 +374,11 @@ def power_to_grid_and_ptg_P2X(v):
 def LCOH_P2X(v, r):
     """Levelized cost of hydrogen, electricity valued at the LCOE."""
     OPEX_ptg = v["OPEX_ptg"] + v["water_consumption_cost"]
-    # operational cost for the electricity consumed to produce hydrogen
-    OPEX_ptg_el = r["LCOE"] * np.sum(v["P_ptg_t"])
+    # yearly cost of the electricity consumed to produce hydrogen
+    OPEX_ptg_el = r["LCOE"] * r["yearly"](v["P_ptg_t"])
     return levelized(
-        costs_per_year=OPEX_ptg,
-        first_costs=OPEX_ptg_el + v["CAPEX_ptg"],
+        costs_per_year=OPEX_ptg + OPEX_ptg_el,
+        first_costs=v["CAPEX_ptg"],
         production_per_year=r["yearly"](v["m_H2_t"]),
         rate=v["ptg_WACC"],
         r=r,
@@ -435,11 +435,11 @@ USE_CASES["P2X"]["io"] = P2X
 
 
 def revenue_P2X_bidirectional(v):
-    """Grid power for the electrolyser is bought at 1.2 times the spot price."""
+    """Grid power for the electrolyser is bought at grid_price_factor times the spot price."""
     return (
         v["hpp_t"] * v["price_t_ext"]
         + v["m_H2_offtake_t"] * v["price_H2"]
-        - v["P_ptg_grid_t"] * 1.2 * v["price_t_ext"]
+        - v["P_ptg_grid_t"] * v["grid_price_factor"] * v["price_t_ext"]
         - v["penalty_t"]
     )
 
@@ -458,6 +458,12 @@ P2X_BIDIRECTIONAL = dict(
         inputs=[
             *P2X_TIMESERIES,
             hourly("P_ptg_grid_t", "Power from grid", "MW"),
+            (
+                "grid_price_factor",
+                dict(
+                    val=1.2, desc="Grid power price for the electrolyser / spot price"
+                ),
+            ),
             *cost_inputs("P2X_bidirectional"),
         ],
         revenue=revenue_P2X_bidirectional,
@@ -522,36 +528,37 @@ def extra_outputs_P2MeOH_bidirectional(v, r):
         v["OPEX_SOEC"] + v["OPEX_DAC"] + v["OPEX_reactor"] + v["water_consumption_cost"]
     )
 
-    # Green methanol: the electricity is valued at the LCOE
-    OPEX_green_el = r["LCOE"] * (
-        np.sum(v["P_SOEC_green_t"])
-        + np.sum(v["P_green_heater_t"])
-        + np.sum(v["P_green_DAC_t"])
-        + np.sum(v["P_green_reactor_t"])
+    # Green methanol: the electricity is valued at the LCOE, per year
+    OPEX_green_el = r["LCOE"] * r["yearly"](
+        v["P_SOEC_green_t"]
+        + v["P_green_heater_t"]
+        + v["P_green_DAC_t"]
+        + v["P_green_reactor_t"]
     )
     LCOgreenMeOH = levelized(
-        costs_per_year=OPEX_P2MeOH,
-        first_costs=OPEX_green_el + v["CAPEX_P2MeOH"],
+        costs_per_year=OPEX_P2MeOH + OPEX_green_el,
+        first_costs=v["CAPEX_P2MeOH"],
         production_per_year=r["yearly"](v["m_green_MeOH_dist_t"]),
         rate=v["P2MeOH_WACC"],
         r=r,
     )
 
-    # Grid methanol: the electricity is valued at the grid price
-    OPEX_grid_el = v["elec_grid_price_t_ext"] * (
-        np.sum(v["P_SOEC_grid_t"])
-        + np.sum(v["P_grid_heater_t"])
-        + np.sum(v["P_grid_DAC_t"])
-        + np.sum(v["P_grid_reactor_t"])
-    )
-    LCOgridMeOH = np.mean(
-        levelized(
-            costs_per_year=OPEX_P2MeOH,
-            first_costs=OPEX_grid_el + v["CAPEX_P2MeOH"],
-            production_per_year=r["yearly"](v["m_grid_MeOH_reactor_t"]),
-            rate=v["P2MeOH_WACC"],
-            r=r,
+    # Grid methanol: the electricity is valued at the grid price of each hour, per year
+    OPEX_grid_el = r["yearly"](
+        v["elec_grid_price_t_ext"]
+        * (
+            v["P_SOEC_grid_t"]
+            + v["P_grid_heater_t"]
+            + v["P_grid_DAC_t"]
+            + v["P_grid_reactor_t"]
         )
+    )
+    LCOgridMeOH = levelized(
+        costs_per_year=OPEX_P2MeOH + OPEX_grid_el,
+        first_costs=v["CAPEX_P2MeOH"],
+        production_per_year=r["yearly"](v["m_grid_MeOH_reactor_t"]),
+        rate=v["P2MeOH_WACC"],
+        r=r,
     )
 
     return {
@@ -654,9 +661,11 @@ def power_without_h2_solarX(v):
 
 def extra_outputs_solarX(v, r):
     # Levelized cost of valued energy, with the costs of all technologies
-    rate = v["discount_rate"]
-    level_costs = np.sum(r["OPEX_total"] / (1 + rate) ** r["iy"]) + r["CAPEX_total"]
-    revenues_discount = np.sum(r["revenues"] / (1 + rate) ** r["iy"])
+    # (real, discounted with the real rate)
+    index = r["inflation_index"]
+    discount = index[1:] * (1 + v["discount_rate"]) ** -r["iy"]
+    level_costs = np.sum(r["OPEX_total"] * discount) + r["CAPEX_total"] * index[0]
+    revenues_discount = np.sum(r["revenues"] * discount)
     lcove = (
         level_costs * np.mean(v["price_el_t_ext"]) / revenues_discount
         if revenues_discount != 0
@@ -665,7 +674,6 @@ def extra_outputs_solarX(v, r):
     return {
         "revenues": np.sum(r["revenues"]),
         "mean_AH2P": mean_yearly(v["h2_t_ext"], r),
-        "break_even_PPA_price_q": np.array([50.0]),
         "lcove": lcove,
     }
 
@@ -716,7 +724,6 @@ SOLARX = dict(
             "penalty_lifetime",
             "break_even_PPA_price",
             "break_even_PPA_price_h2",
-            "break_even_PPA_price_q",
             "lcove",
         ],
     ),

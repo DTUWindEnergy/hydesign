@@ -10,7 +10,7 @@ from hydesign.finance.utils import (  # noqa: F401  (also re-exported)
     calculate_IRR,
     calculate_NPV_IRR,
     calculate_WACC,
-    fold_to_year_0,
+    fold_to_year,
     get_inflation_index,
     shared_infrastructure,
     solve_break_even,
@@ -52,6 +52,10 @@ class finance:
         solar_operation_year=0,
         battery_operation_year=0,
         sink_cash_flows_before_year_zero=False,  # leave them out of NPV, IRR, break-even
+        # LCOE options
+        LCOE_include_decommissioning=False,
+        LCOE_pre_tax_WACC=False,  # discount with WACC / (1 - tax rate)
+        LCOE_sink_cash_flows_before_year_zero=False,  # costs and energy from year zero on
         use_case="standard",
         intervals_per_hour=None,  # default from the use case
         **parameters,  # fixed values of use-case inputs, e.g. price_H2 for P2X
@@ -87,6 +91,11 @@ class finance:
         self.inflation = inflation
         self.ref_yr_inflation = int(ref_yr_inflation)
         self.sink_cash_flows_before_year_zero = sink_cash_flows_before_year_zero
+        self.LCOE_include_decommissioning = LCOE_include_decommissioning
+        self.LCOE_pre_tax_WACC = LCOE_pre_tax_WACC
+        self.LCOE_sink_cash_flows_before_year_zero = (
+            LCOE_sink_cash_flows_before_year_zero
+        )
 
         # Deployment of each technology
         self.technology_schedule = technology_schedule
@@ -99,6 +108,37 @@ class finance:
             "solar": int(solar_operation_year),
             "battery": int(battery_operation_year),
         }
+
+        # Plant timeline: from the first CAPEX payment to the end of the last lifetime
+        deployments = [
+            d
+            for d in (self.deployment(name) for name in self.technologies)
+            if d is not None
+        ]
+        first_year = min(
+            [0, self.ref_yr_inflation]
+            + [
+                d["deployment_year"] + min(min(d["capex_phasing"]["years"]), 0)
+                for d in deployments
+            ]
+        )
+        last_year = max(
+            [self.project_life_y, self.ref_yr_inflation]
+            + [d["deployment_year"] + d["lifetime"] for d in deployments]
+        )
+        self.timeline = np.arange(first_year, last_year + 1)
+
+    def deployment(self, name):
+        """Deployment year, lifetime and CAPEX phasing of a technology (None: not deployed)."""
+        if name == "shared":
+            return None  # follows the other technologies
+        if self.technology_schedule is not None and name in SCHEDULABLE_TECHNOLOGIES:
+            return self.technology_schedule.get(name)
+        return dict(
+            deployment_year=self.operation_year.get(name, 0),
+            lifetime=self.life_y,
+            capex_phasing=self.default_capex_phasing,
+        )
 
     def values(self, inputs):
         """All values by name: input defaults, inputs, then constructor parameters."""
@@ -125,21 +165,9 @@ class finance:
         # ===================================================================
         technologies = {}
         for name, t in use_case_technologies.items():
-            if name == "shared":
+            deployment = self.deployment(name)
+            if deployment is None:
                 continue
-            if (
-                self.technology_schedule is not None
-                and name in SCHEDULABLE_TECHNOLOGIES
-            ):
-                if name not in self.technology_schedule:
-                    continue  # not deployed
-                deployment = self.technology_schedule[name]
-            else:
-                deployment = dict(
-                    deployment_year=self.operation_year.get(name, 0),
-                    lifetime=self.life_y,
-                    capex_phasing=self.default_capex_phasing,
-                )
             technologies[name] = dict(
                 technology=name,
                 CAPEX=_scalar(v[t["CAPEX"]]),
@@ -214,17 +242,7 @@ class finance:
         # -------------------------------------------------------------------
         # 1) Timeline: from the first CAPEX payment to the end of the last lifetime
         # -------------------------------------------------------------------
-        timeline = np.arange(
-            min(
-                [0, year_zero]
-                + [t["deployment_year"] + t["years"][0] for t in technologies.values()]
-            ),
-            max(
-                [N, year_zero]
-                + [t["deployment_year"] + t["years"][-1] for t in technologies.values()]
-            )
-            + 1,
-        )
+        timeline = self.timeline
         inflation_index = get_inflation_index(
             yr=timeline,
             inflation_yr=self.inflation_yr,
@@ -235,7 +253,7 @@ class finance:
         # -------------------------------------------------------------------
         # 2) Allocate the plant vectors, per technology of the use case (real money)
         # -------------------------------------------------------------------
-        keys = ("CAPEX_vec", "CAPEX_deployment_vec", "OPEX_vec", "decommissioning_vec")
+        keys = ("CAPEX_vec", "OPEX_vec", "decommissioning_vec")
         plant = {
             name: {key: np.zeros(len(timeline)) for key in keys}
             for name in use_case_technologies
@@ -245,7 +263,7 @@ class finance:
         # -------------------------------------------------------------------
         # 3) Populate: place the vectors of each technology at its deployment year.
         # The depreciation is of the nominal CAPEX, with payments before project
-        # year 0 compounded to year 0.
+        # year 0 compounded to project year 0.
         # -------------------------------------------------------------------
         for t in technologies.values():
             at = t["deployment_year"] + t["years"] - timeline[0]
@@ -254,7 +272,7 @@ class finance:
             CAPEX_nominal = np.zeros(len(timeline))
             CAPEX_nominal[at] = t["CAPEX_vec"] * inflation_index[at]
             depreciation_vec[at] += (
-                np.sum(fold_to_year_0(CAPEX_nominal, timeline, discount_rate))
+                np.sum(fold_to_year(CAPEX_nominal, timeline, 0, discount_rate))
                 * t["depreciation_share_vec"]
             )
 
@@ -295,19 +313,17 @@ class finance:
         cash_flow = cash_flow_of(revenues)
 
         # -------------------------------------------------------------------
-        # 5) The cash flows that are valued. Cash flows before project year 0
-        # are compounded to year 0; those before year zero are left out if sunk.
+        # 5) The cash flows that are valued, from year zero on. Cash flows before
+        # year zero are compounded to year zero, or left out if sunk.
         # -------------------------------------------------------------------
-        first_valued = max(year_zero, 0) if self.sink_cash_flows_before_year_zero else 0
-
         def valued(cash_flow):
-            return fold_to_year_0(cash_flow, timeline, discount_rate)[first_valued:]
+            if self.sink_cash_flows_before_year_zero:
+                return cash_flow[timeline >= year_zero]
+            return fold_to_year(cash_flow, timeline, year_zero, discount_rate)
 
         def NPV_of(valued_cash_flow):
             """NPV in year zero."""
-            return npf.npv(discount_rate, valued_cash_flow) * (1 + discount_rate) ** (
-                year_zero - first_valued
-            )
+            return npf.npv(discount_rate, valued_cash_flow)
 
         # -------------------------------------------------------------------
         # 6) Metrics
@@ -330,27 +346,41 @@ class finance:
                 output_name, NPV_of_price, x0
             )
 
-        # LCOE: real costs and energy, discounted with the WACC of the technologies
-        # in the LCOE. CAPEX is counted in the deployment year (phasing is ignored).
-        LCOE_discount = (1 + LCOE_WACC) ** -timeline
+        # LCOE: nominal costs (CAPEX payments and OPEX) of the technologies in the
+        # LCOE, discounted to year zero with their WACC. Real LCOE: the energy is
+        # valued at a price that is constant in year-zero money (rises with
+        # inflation); nominal LCOE: at a price that is constant in money of the day.
+        if self.LCOE_pre_tax_WACC:
+            LCOE_WACC = LCOE_WACC / (1 - tax_rate)
+        LCOE_discount = (1 + LCOE_WACC) ** -(timeline - year_zero)
+        if self.LCOE_sink_cash_flows_before_year_zero:
+            LCOE_discount = LCOE_discount * (timeline >= year_zero)
+        LCOE_cost_keys = ["CAPEX_vec", "OPEX_vec"]
+        if self.LCOE_include_decommissioning:
+            LCOE_cost_keys.append("decommissioning_vec")
         level_costs = sum(
-            np.sum(
-                (plant[name]["CAPEX_deployment_vec"] + plant[name]["OPEX_vec"])
-                * LCOE_discount
-            )
+            np.sum(plant[name][key] * inflation_index * LCOE_discount)
             for name in LCOE_technologies
+            for key in LCOE_cost_keys
         )
-        level_AEP = np.sum(LCOE_energy_vec * LCOE_discount)
-        if level_AEP > 0:
-            LCOE = level_costs / level_AEP  # in Euro/MWh
-        else:
-            LCOE = 1e6
 
-        # Outputs. Vectors on the years 0..N: CAPEX nominal (early payments
-        # compounded to year 0), OPEX real per operating year.
+        def levelized_cost(price_index):
+            level_energy = np.sum(LCOE_energy_vec * price_index * LCOE_discount)
+            return level_costs / level_energy if level_energy > 0 else 1e6
+
+        # Real discount rate (Fisher), with the mean inflation of the operating years
+        operating_index = inflation_index[(timeline >= 0) & (timeline <= N)]
+        mean_inflation = (operating_index[-1] / operating_index[0]) ** (1 / N) - 1
+        WACC_real = (1 + discount_rate) / (1 + mean_inflation) - 1
+
+        LCOE = levelized_cost(inflation_index)  # in Euro/MWh of year zero
+        LCOE_nominal = levelized_cost(1)
+
+        # Outputs. Vectors on the project years 0..N: CAPEX nominal (early payments
+        # compounded to project year 0), OPEX real per operating year.
         def CAPEX_output(CAPEX_real_vec):
-            return fold_to_year_0(
-                CAPEX_real_vec * inflation_index, timeline, discount_rate
+            return fold_to_year(
+                CAPEX_real_vec * inflation_index, timeline, 0, discount_rate
             )[: N + 1]
 
         CAPEX = np.sum(CAPEX_vec)  # total CAPEX (real)
@@ -362,11 +392,16 @@ class finance:
             "IRR": IRR,
             "NPV_over_CAPEX": NPV / CAPEX,
             "LCOE": LCOE,
+            "LCOE_nominal": LCOE_nominal,
             "mean_AEP": np.mean(AEP_per_year),
             **break_even,
             "WACC": discount_rate,
+            "WACC_real": WACC_real,
             "inflation_index": inflation_index[(timeline >= 0) & (timeline <= N)],
-            "cashflow_vec": fold_to_year_0(cash_flow, timeline, discount_rate)[: N + 1],
+            "cashflow_vec": fold_to_year(cash_flow, timeline, 0, discount_rate)[
+                : N + 1
+            ],
+            "cashflow_valued_vec": valued(cash_flow),
             "CAPEX_vec": CAPEX_output(CAPEX_vec),
             "OPEX_vec": OPEX_vec[operating],
         }
@@ -406,12 +441,28 @@ class finance:
         n_points = [self.project_life_y + 1]
         outputs = [
             ("revenues", dict(desc="Mean yearly revenue (real)")),
+            ("LCOE", dict(desc="Real levelized cost of energy (year-zero money)")),
+            (
+                "LCOE_nominal",
+                dict(desc="Nominal levelized cost of energy (money of the day)"),
+            ),
             ("WACC", dict(desc="CAPEX weighted WACC (nominal, post-tax)")),
+            (
+                "WACC_real",
+                dict(desc="Real WACC: (1 + WACC) / (1 + mean inflation) - 1"),
+            ),
             (
                 "inflation_index",
                 dict(desc="Inflation index, 1 in year zero", shape=n_points),
             ),
             ("cashflow_vec", dict(desc="Nominal post-tax cash flow", shape=n_points)),
+            (
+                "cashflow_valued_vec",
+                dict(
+                    desc="Cash flow of the NPV and IRR, from year zero on",
+                    shape=[int(np.sum(self.timeline >= self.ref_yr_inflation))],
+                ),
+            ),
         ]
         for t in self.technologies.values():
             outputs.append(
@@ -442,6 +493,21 @@ class finance:
             )
         )
         return outputs
+
+
+FINANCE_OPTIONS = {
+    "sink_cash_flows_before_year_zero": False,
+    "LCOE_include_decommissioning": False,
+    "LCOE_pre_tax_WACC": False,
+    "LCOE_sink_cash_flows_before_year_zero": False,
+}
+
+
+def finance_options(sim_pars):
+    """Optional finance switches from the simulation parameters, with their defaults."""
+    return {
+        name: sim_pars.get(name, default) for name, default in FINANCE_OPTIONS.items()
+    }
 
 
 class finance_comp(ComponentWrapper):

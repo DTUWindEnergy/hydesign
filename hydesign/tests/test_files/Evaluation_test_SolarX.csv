@@ -11,12 +11,14 @@ v_molten_salt_tank_m3;2300.0
 area_cst_receiver_m2;9.0
 area_dni_reactor_biogas_h2;4.0
 area_el_reactor_biogas_h2;16.0
-NPV_over_CAPEX;-0.8520813034576487
-NPV [MEuro];-68.80300901029474
+NPV_over_CAPEX;-0.8520813034576493
+NPV [MEuro];-68.80300901029482
 IRR;0.0
-LCOE [Euro/MWh];162.075933017585
-LCOVE [Euro/MWh];173.1451831384466
-Revenues [MEuro];36.18638776698614
+LCOE [Euro/MWh];162.0759330175857
+LCOE nominal [Euro/MWh];162.0759330175857
+WACC real [-];0.050000000000000044
+LCOVE [Euro/MWh];173.14518313844732
+Revenues [MEuro];36.186387766986
 CAPEX [MEuro];80.747
 OPEX [MEuro];0.6
 SF CAPEX [MEuro];23.0
@@ -30,9 +32,9 @@ BiogasH2 OPEX [MEuro];0.0
 Shared CAPEX [MEuro];18.75
 Shared Opex [MEuro];0.0
 penalty lifetime [MEuro];0.0
-AEP [GWh];36.51173685708972
+AEP [GWh];36.51173685708958
 AH2P [T];0.0
-GUF;0.20840032452676782
+GUF;0.208400324526767
 Total curtailment [GWh];0.0
-Break-even PPA price el [Euro/MWh];173.34694577960772
+Break-even PPA price el [Euro/MWh];173.34694577943634
 Break-even PPA price H2 [Euro/kg];50.0

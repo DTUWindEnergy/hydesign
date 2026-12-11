@@ -198,7 +198,7 @@ def generate_availability_ensamble(
                     sampling_const=sampling_const,
                     component_name=component_name,
                 )
-                ds_batch["batch_no"] = batch
+                ds_batch = ds_batch.assign_coords(batch_no=batch)
                 ds_batch["final_seed"] = final_seed
                 ds_batch["seed"] = seed
                 dss_batch.append(ds_batch)
@@ -216,7 +216,7 @@ def generate_availability_ensamble(
                 component_name=component_name,
             )
         dss.append(ds)
-    ds_out = xr.concat(dss, "seed")
+    ds_out = xr.concat(dss, "seed", join="outer", coords="different", compat="equals")
     if file_name is not None:
         ds_out.to_netcdf(file_name)
     return ds_out
